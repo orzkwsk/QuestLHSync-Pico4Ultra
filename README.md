@@ -31,13 +31,22 @@ Lighthouse controller or tracker. Use a trusted local network.
    ```
 
 3. Connect the headset to your PC over ADB. From the APK's folder, run
-   `adb install -r PicoLHSync.apk`. Open PicoLHSync, enter the PC's IPv4
-   address and tap **カメラ取得を開始** (Start capture). Review the calibration
-   prompt and authorize the local ADB connection.
+   `adb install -r PicoLHSync.apk`. PICO OS may need internet access on the
+   first launch. Open PicoLHSync, enter the PC's IPv4 address and tap
+   **カメラ取得を開始** (Start capture). Review the calibration prompt and
+   authorize the local ADB connection.
 4. Disable other space correction tools. Start PCVR streaming and SteamVR.
    Hold the controller or wear the tracker. Slowly look between the base
    stations while moving your head until the QuestLHSync dashboard shows
    **Locked**.
+
+The release APK uses the application ID `io.github.orzkwsk.questlhsync.pico`.
+Its signing certificate has this SHA-256 fingerprint
+(`apksigner verify --print-certs PicoLHSync.apk`).
+
+```text
+a6569edf9d337c46f27e6b3f207f74893e35735541937177845bb8de9948f639
+```
 
 Capture stops on disconnect. Tap **停止** (Stop) in the app or its notification
 to stop waiting for the PC. On PICO 4 Ultra, **Force recalibrate** clears
@@ -74,14 +83,21 @@ one copy of the driver.
 ```powershell
 .\build.bat
 python -B pico4ultra/build.py --android "<AndroidPlayer directory>" --out out
-adb install -r out/PicoLHSync.apk
+adb install -r out/PicoLHSync-debug.apk
 python install.py
 ```
+
+The debug APK uses the `.debug` application ID suffix. Stop capture in one
+version before starting the other. To sign `PicoLHSync.apk` for distribution,
+pass `--release-keystore <path-to-keystore>` to the build script. It uses
+the `picolhsync` alias and prompts for the keystore password unless
+`PICOLHSYNC_STORE_PASS` is set. Keep the keystore and password outside
+the repository.
 
 To unregister a source build, close SteamVR and run `python install.py remove`.
 
 For an offline solver test, run `build_replay.bat` followed by
-`python -B pico4ultra/tests/replay.py out/PicoLHSync.apk <offline_data_0.offline> out/qlhs_replay.exe`.
+`python -B pico4ultra/tests/replay.py out/PicoLHSync-debug.apk <offline_data_0.offline> out/qlhs_replay.exe`.
 Keep diagnostic recordings and APKs built with `--recording` or `--pc` private.
 
 </details>
