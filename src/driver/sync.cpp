@@ -150,22 +150,25 @@ bool Optics::Load(const std::string &json, std::string *err) {
     for (int j = 0; j < 6; j++) k.k[j] = dc[j];
     k.p[0] = dc[6]; k.p[1] = dc[7];
     k.ir = sensor && sensor->t == JVal::Str && sensor->s == "OV7251" ? kIR : 1.0;
-    if (ultra) {
-      // Decode the on-device A9210 profile (see pico4ultra/calibration.py).
-      // Rotate IMU axes (up, left, back) into head axes (right, up, back).
-      for (int col = 0; col < 3; ++col) {
-        std::swap(k.R.m[0][col], k.R.m[1][col]);
-        k.R.m[0][col] *= -1;
-      }
-      k.t = {0.05 - k.t.y, k.t.x + 0.02, k.t.z - 0.04};
-      k.f /= 1 - 0.0058;
-      k.fy /= 1 - 0.0058;
-      k.cy -= 1;
-    }
     k.valid = true;
     n++;
   }
   if (!n) { if (err) *err = "no tracking camera calibration"; return false; }
+  if (ultra) {
+    // PICO IMU axes (up, left, back) to SteamVR head axes (right, up, back).
+    constexpr M3 Rhi{{{0, -1, 0}, {1, 0, 0}, {0, 0, 1}}};
+    // The A9210 encoder already accounts for the physical head origin.
+    // Undo only the wire offsets in pico4ultra/calibration.py.
+    constexpr V3 o{-0.02, 0.05, 0.04};
+    for (int i = 0; i < kMaxCam; i++) {
+      if (!out[i].valid) continue;
+      out[i].R = Rhi * out[i].R;
+      out[i].t = Rhi * (out[i].t - o);
+      out[i].f /= 1 - 0.0058;
+      out[i].fy /= 1 - 0.0058;
+      out[i].cy -= 1;
+    }
+  }
   for (int i = 0; i < kMaxCam; i++) cams_[i] = out[i];
   device_ = model && model->t == JVal::Str ? model->s : "";
   headset_ = ultra ? kPico4Ultra : gxr ? kGalaxyXR : kQuest;
