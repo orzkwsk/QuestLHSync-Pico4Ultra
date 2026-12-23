@@ -1,7 +1,100 @@
-# QuestLHSync
+# QuestLHSync for PICO 4 Ultra
 
-For **PICO 4 Ultra**, see [setup and calibration](#pico-4-ultra). This
-experimental port uses a non-root APK and the SteamVR driver built here.
+This experimental fork of [QuestLHSync by CreoleVR](https://github.com/CreoleVR/QuestLHSync)
+uses the PICO 4 Ultra's tracking cameras to align Lighthouse controllers and
+trackers with your headset in SteamVR. You don't need a tracker on your headset
+or a separate space calibrator.
+
+**No root or Magisk required.** PicoLHSync uses **ADB on the headset** to access
+the cameras. Enable USB debugging and make sure the headset can reach its own
+ADB service at `127.0.0.1:5555`. After installation, you can disconnect ADB
+on the PC. Keep USB debugging enabled on the headset.
+
+**[Download the APK and SteamVR driver](https://github.com/orzkwsk/QuestLHSync-Pico4Ultra/releases/latest)**
+· [Setup](#pico-4-ultra) · [Quest and Steam Frame](#questlhsync)
+
+## PICO 4 Ultra
+
+The app checks for **A9210, firmware build `1786140970`**. You'll need a
+Windows x64 PC with SteamVR, at least two visible base stations and a powered
+Lighthouse controller or tracker. Use a trusted local network.
+
+1. Download `PicoLHSync.apk` and `QuestLHSync-steamvr-<version>.zip` from the
+   release above. The upstream PC installer downloads a different driver.
+2. Close SteamVR. Extract the ZIP to a permanent location. Open PowerShell in
+   the folder containing `questlhsync` and register the driver once. Adjust
+   the SteamVR path if needed.
+
+   ```powershell
+   $vrpathreg = "C:\Program Files (x86)\Steam\steamapps\common\SteamVR\bin\win64\vrpathreg.exe"
+   & $vrpathreg adddriver (Resolve-Path .\questlhsync).Path
+   ```
+
+3. Connect the headset to your PC over ADB. From the APK's folder, run
+   `adb install -r PicoLHSync.apk`. Open PicoLHSync, enter the PC's IPv4
+   address and tap **カメラ取得を開始** (Start capture). Review the calibration
+   prompt and authorize the local ADB connection.
+4. Disable other space correction tools. Start PCVR streaming and SteamVR.
+   Hold the controller or wear the tracker. Slowly look between the base
+   stations while moving your head until the QuestLHSync dashboard shows
+   **Locked**.
+
+Capture stops on disconnect. Tap **停止** (Stop) in the app or its notification
+to stop waiting for the PC. On PICO 4 Ultra, **Force recalibrate** clears
+the alignment and observations but keeps the learned camera timing.
+
+<details>
+<summary>Camera access and privacy</summary>
+
+A helper runs under the headset's ADB shell account. First-time calibration
+temporarily records about four seconds of camera images in `/sdcard/maps`.
+It stops if that directory already exists. The app saves calibration in
+private storage and removes the recording on success. Check for leftover
+files after an interruption.
+
+Images stay on the headset. Only the configured PC address can discover
+(UDP 47281) and connect to the app (TCP 47280). Light spot and timing data,
+calibration, a calibration-derived ID, model and build travel in plaintext.
+
+</details>
+
+<details>
+<summary>Uninstall or build from source</summary>
+
+To remove the packaged driver, close SteamVR and repeat the registration
+command from the same folder with `removedriver` in place of `adddriver`.
+To remove the APK, run `adb uninstall io.github.orzkwsk.questlhsync.pico`.
+
+To build from source, use Visual Studio C++, Python 3.10+, Unity 2022.3
+AndroidPlayer (OpenJDK, NDK, SDK platform 32 and Build Tools 32.0.0) and
+the standard Android debug keystore. Close SteamVR, connect the headset
+over ADB and run these commands from the repository root. Register only
+one copy of the driver.
+
+```powershell
+.\build.bat
+python -B pico4ultra/build.py --android "<AndroidPlayer directory>" --out out
+adb install -r out/PicoLHSync.apk
+python install.py
+```
+
+To unregister a source build, close SteamVR and run `python install.py remove`.
+
+For an offline solver test, run `build_replay.bat` followed by
+`python -B pico4ultra/tests/replay.py out/PicoLHSync.apk <offline_data_0.offline> out/qlhs_replay.exe`.
+Keep diagnostic recordings and APKs built with `--recording` or `--pc` private.
+
+</details>
+
+The PICO camera transform, light filtering and alignment checks are adapted
+from [UndefinedSignal's PICO 4 Pro port](https://github.com/UndefinedSignal/QuestLHSync-pico4pro).
+
+---
+
+The original QuestLHSync README follows. Its installation and update
+instructions apply to Quest and Steam Frame.
+
+# QuestLHSync
 
 Lighthouse trackers, controllers and base stations aligned to a Quest's or a
 Steam Frame's own tracking, with nothing mounted on the headset. The headset's
@@ -29,7 +122,6 @@ headset module.
   [Magisk](https://github.com/topjohnwu/Magisk).
 - Or a **Steam Frame**. No root, no developer password: everything installs as
   your user.
-- Or a **PICO 4 Ultra** (A9210, build `1786140970`).
 - **SteamVR base stations**, 1.0 or 2.0.
 - **Windows with SteamVR**, with the headset streamed by anything: Steam Link,
   Link, Air Link, Virtual Desktop, ALVR, CreoleCast...
@@ -37,40 +129,7 @@ headset module.
 - At least **one lighthouse device switched on** (a tracker or an Index
   controller). SteamVR only shows base stations while one is on.
 
-## PICO 4 Ultra
-
-Use this checkout for both the APK and the driver. The upstream installer
-downloads a different driver. You need Windows x64, Visual Studio C++,
-Python 3.10+, Unity 2022.3 AndroidPlayer (OpenJDK, NDK, SDK platform 32 and
-Build Tools 32.0.0) and the standard Android debug keystore.
-
-Enable USB debugging and make sure the headset can reach its own ADB service
-at `127.0.0.1:5555`. The app checks the model and firmware before accessing
-private camera interfaces. Close SteamVR, connect the headset over ADB and
-run these commands from the repository root.
-
-```powershell
-.\build.bat
-python -B pico4ultra/build.py --android "<AndroidPlayer directory>" --out out
-adb install -r out/PicoLHSync.apk
-python install.py
-```
-
-Register only one copy of the driver. Disable other space correction tools.
-Open PicoLHSync, enter the PC's IPv4 address, start capture and review the
-calibration and local ADB prompts. Start PCVR streaming and SteamVR. Wear a
-tracker or hold a controller and look slowly between at least two base
-stations while moving your head. Capture stops on disconnect. Use the app
-or its notification to stop waiting for the PC.
-
-To uninstall, close SteamVR, run `python install.py remove` and
-`adb uninstall io.github.orzkwsk.questlhsync.pico`.
-
-For an offline solver test, run `build_replay.bat` followed by
-`python -B pico4ultra/tests/replay.py out/PicoLHSync.apk <offline_data_0.offline> out/qlhs_replay.exe`.
-Keep diagnostic recordings and APKs built with `--recording` or `--pc` private.
-
-## Install for Quest and Steam Frame
+## Install
 
 Each device has its own file in
 [Releases](https://github.com/CreoleVR/QuestLHSync/releases).
@@ -138,8 +197,7 @@ controllers' and trackers' accelerometers level it as they move about.
 - **Record session** saves what the driver receives to a file, for bug reports.
 - **Force recalibrate** drops everything learned about the alignment and starts
   over, for when it sits stuck on a wrong fit. It clears the sightings, the fit,
-  the headset's saved alignment and pose timing (the Ultra keeps its learned
-  timing), and an automatic reference frame
+  the headset's saved alignment and pose timing, and an automatic reference frame
   (`stations.json`: pinned again from SteamVR's base stations, its level found
   again). Lighthouse devices go back to SteamVR's own places until the cameras
   have found the base stations again. A reference frame you measured yourself
@@ -185,17 +243,7 @@ With a wired headset (SteamVR's headset is a lighthouse one, or tracked by a dri
 
 ## Privacy and security
 
-On **PICO 4 Ultra**, a local ADB helper runs under the shell account. First
-calibration records about four seconds of images under `/sdcard/maps` and
-stops if the directory already exists. The app saves calibration in private
-storage and removes the recording on success. Check for leftover files after
-an interruption. Images stay on the headset. Only the configured PC address
-can discover (UDP 47281) and connect (TCP 47280) to the app. Spot and timing
-data, calibration, a calibration-derived ID, model and build travel in
-plaintext. Use a trusted LAN.
-
-For **Quest and Steam Frame**, the PC side writes only to
-`%LOCALAPPDATA%\QuestLHSync` and only talks to the
+The PC side writes only to `%LOCALAPPDATA%\QuestLHSync` and only talks to the
 headset. The headset part answers anyone on the local network without
 authentication. It sends bright-spot positions (never images), the camera
 calibration, and the headset's serial number, model and firmware. Use it on a
