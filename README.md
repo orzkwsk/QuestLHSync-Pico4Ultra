@@ -1,7 +1,14 @@
-# QuestLHSync for PICO 4 Ultra
+# PicoLHSync Unlimited
+
+**Experimental APK for testing unverified PICO headsets and firmware.**
+Unlimited removes the A9210 / build `1786140970` restriction. It still assumes
+the same camera ABI, four-camera layout and calibration format. Other models
+and firmware may fail, crash the camera helper or give incorrect tracking.
+Compatibility is not guaranteed. Check the actual model and firmware with
+`adb logcat -s PicoLHSync` after starting capture.
 
 This experimental fork of [QuestLHSync by CreoleVR](https://github.com/CreoleVR/QuestLHSync)
-uses the PICO 4 Ultra's tracking cameras to align Lighthouse controllers and
+uses the headset's tracking cameras to align Lighthouse controllers and
 trackers with your headset in SteamVR. You don't need a tracker on your headset
 or a separate space calibrator.
 
@@ -10,17 +17,17 @@ the cameras. Enable USB debugging and make sure the headset can reach its own
 ADB service at `127.0.0.1:5555`. After installation, you can disconnect ADB
 on the PC. Keep USB debugging enabled on the headset.
 
-**[Download the APK and SteamVR driver](https://github.com/orzkwsk/QuestLHSync-Pico4Ultra/releases/latest)**
-· [Setup](#pico-4-ultra) · [Quest and Steam Frame](#questlhsync)
+**[Releases](https://github.com/orzkwsk/QuestLHSync-Pico4Ultra/releases)**
+· [Setup](#pico-setup) · [Quest and Steam Frame](#questlhsync)
 
-## PICO 4 Ultra
+## PICO setup
 
-The app checks for **A9210, firmware build `1786140970`**. You'll need a
-Windows x64 PC with SteamVR, at least two visible base stations and a powered
+You'll need a Windows x64 PC with SteamVR, at least two visible base stations and a powered
 Lighthouse controller or tracker. Use a trusted local network.
 
-1. Download `PicoLHSync.apk` and `QuestLHSync-steamvr-<version>.zip` from the
-   release above. The upstream PC installer downloads a different driver.
+1. Download `PicoLHSync-unlimited.apk` from the `-unlimited` release and
+   `QuestLHSync-steamvr-<version>.zip` from the matching stable release
+   (same tag without `-unlimited`). Skip step 2 if that driver is registered.
 2. Close SteamVR. Extract the ZIP to a permanent location. Open PowerShell in
    the folder containing `questlhsync` and register the driver once. Adjust
    the SteamVR path if needed.
@@ -31,7 +38,7 @@ Lighthouse controller or tracker. Use a trusted local network.
    ```
 
 3. Connect the headset to your PC over ADB. From the APK's folder, run
-   `adb install -r PicoLHSync.apk`. PICO OS may need internet access on the
+   `adb install -r PicoLHSync-unlimited.apk`. PICO OS may need internet access on the
    first launch. Open PicoLHSync, enter the PC's IPv4 address and tap
    **カメラ取得を開始** (Start capture). Review the calibration prompt and
    authorize the local ADB connection.
@@ -40,9 +47,12 @@ Lighthouse controller or tracker. Use a trusted local network.
    stations while moving your head until the QuestLHSync dashboard shows
    **Locked**.
 
-The release APK uses the application ID `io.github.orzkwsk.questlhsync.pico`.
+Unlimited and the matching stable APK share the application ID
+`io.github.orzkwsk.questlhsync.pico`, version code and signing key.
+Installing either with `adb install -r` replaces the other and keeps app data.
+Unlimited stores its own calibration per model and firmware build.
 Its signing certificate has this SHA-256 fingerprint
-(`apksigner verify --print-certs PicoLHSync.apk`).
+(`apksigner verify --print-certs PicoLHSync-unlimited.apk`).
 
 ```text
 a6569edf9d337c46f27e6b3f207f74893e35735541937177845bb8de9948f639
@@ -63,7 +73,9 @@ files after an interruption.
 
 Images stay on the headset. Only the configured PC address can discover
 (UDP 47281) and connect to the app (TCP 47280). Light spot and timing data,
-calibration, a calibration-derived ID, model and build travel in plaintext.
+calibration, a calibration-derived ID and compatibility identifiers travel in
+plaintext. The protocol still reports PICO 4 Ultra / A9210 / `1786140970`
+to the PC. Use the headset log for the actual device information.
 
 </details>
 
@@ -83,12 +95,12 @@ one copy of the driver.
 ```powershell
 .\build.bat
 python -B pico4ultra/build.py --android "<AndroidPlayer directory>" --out out
-adb install -r out/PicoLHSync-debug.apk
+adb install -r out/PicoLHSync-unlimited-debug.apk
 python install.py
 ```
 
 The debug APK uses the `.debug` application ID suffix. Stop capture in one
-version before starting the other. To sign `PicoLHSync.apk` for distribution,
+version before starting the other. To sign `PicoLHSync-unlimited.apk` for distribution,
 pass `--release-keystore <path-to-keystore>` to the build script. It uses
 the `picolhsync` alias and prompts for the keystore password unless
 `PICOLHSYNC_STORE_PASS` is set. Keep the keystore and password outside
@@ -97,7 +109,7 @@ the repository.
 To unregister a source build, close SteamVR and run `python install.py remove`.
 
 For an offline solver test, run `build_replay.bat` followed by
-`python -B pico4ultra/tests/replay.py out/PicoLHSync-debug.apk <offline_data_0.offline> out/qlhs_replay.exe`.
+`python -B pico4ultra/tests/replay.py out/PicoLHSync-unlimited-debug.apk <offline_data_0.offline> out/qlhs_replay.exe`.
 Keep diagnostic recordings and APKs built with `--recording` or `--pc` private.
 
 </details>

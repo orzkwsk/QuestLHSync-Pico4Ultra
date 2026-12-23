@@ -71,23 +71,35 @@ public final class CaptureService extends Service {
     }
 
     private static AtomicFile profile(Context context) {
-        return new AtomicFile(new File(context.getFilesDir(), "A9210-1786140970.json"));
+        // Keep property values out of paths and separate pairs even when they contain dashes.
+        String key = Build.MODEL + "\0" + Build.VERSION.INCREMENTAL;
+        UUID id = UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8));
+        return new AtomicFile(new File(context.getFilesDir(), "calibration-" + id + ".json"));
+    }
+
+    private static boolean hasPreset(Context context) {
+        // Private --recording builds embed a profile for the original firmware only.
+        if (!"A9210".equals(Build.MODEL) || !"1786140970".equals(Build.VERSION.INCREMENTAL))
+            return false;
+        try (InputStream in = context.getAssets().open("calibration.json")) {
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     static boolean needsCalibration(Context context) {
-        try (InputStream in = context.getAssets().open("calibration.json")) {
-            return false;
-        } catch (IOException e) {
-            return !profile(context).getBaseFile().exists();
-        }
+        return !hasPreset(context) && !profile(context).getBaseFile().exists();
     }
 
     private void connect(LocalAdb local) throws Exception {
         report("内部ADBに接続中");
         local.connect();
-        if (!"2000".equals(local.text("id -u")) || !"A9210".equals(local.text("getprop ro.product.model"))
-            || !"1786140970".equals(local.text("getprop ro.build.version.incremental")))
-            throw new IllegalStateException("未対応の機種、ファームウェア、またはADB権限");
+        if (!"2000".equals(local.text("id -u")))
+            throw new IllegalStateException("ADB shell 権限が必要です");
+        if (!Build.MODEL.equals(local.text("getprop ro.product.model"))
+            || !Build.VERSION.INCREMENTAL.equals(local.text("getprop ro.build.version.incremental")))
+            throw new IllegalStateException("ADB の機種またはビルドが端末と一致しません");
     }
 
     private String script(byte[] helper, boolean calibration) throws Exception {
@@ -100,11 +112,8 @@ public final class CaptureService extends Service {
     }
 
     private byte[] loadProfile(byte[] helper, boolean allowed) throws Exception {
-        try {
+        if (hasPreset(this))
             return asset("calibration.json");
-        } catch (FileNotFoundException absent) {
-            // Generic APK: only use a calibration acquired on this device.
-        }
         AtomicFile file = profile(this);
         if (file.getBaseFile().exists())
             return file.readFully();
@@ -148,6 +157,10 @@ public final class CaptureService extends Service {
 
     private void capture(String pc, boolean allowed) {
         try {
+            Log.i(TAG, "Unlimited model=" + Build.MODEL + " fw=" + Build.VERSION.INCREMENTAL);
+            if (Build.MODEL.trim().isEmpty() || Build.UNKNOWN.equals(Build.MODEL)
+                || Build.VERSION.INCREMENTAL.trim().isEmpty() || Build.UNKNOWN.equals(Build.VERSION.INCREMENTAL))
+                throw new IllegalStateException("機種またはビルドを取得できません");
             byte[] helper = asset("capture");
             byte[] calibration = loadProfile(helper, allowed);
             if (stopping) return;
@@ -190,7 +203,11 @@ public final class CaptureService extends Service {
                 connect(local);
                 report("4眼の短露光フレームを待機中");
                 local.stream(script(helper, false), frames);
-                throw new IOException("カメラ処理が終了しました");
+                // A helper exit can signal an incompatible camera ABI. Only retry ADB I/O.
+                synchronized (this) {
+                    if (stopping || generation != session) return;
+                    throw new IllegalStateException("カメラ処理が終了しました");
+                }
             } catch (IOException failure) {
                 synchronized (this) {
                     if (stopping || generation != session) return;
@@ -221,13 +238,13 @@ public final class CaptureService extends Service {
         @Override
         public void write(int b) throws IOException {
             if (length == line.length)
-                throw new IOException("フレーム長異常");
+                throw new IllegalStateException("フレーム長異常");
             line[length++] = (byte) b;
             if (b != '\n')
                 return;
             String text = new String(line, 0, length - 1, StandardCharsets.US_ASCII);
             if (text.startsWith("E "))
-                throw new IOException("CameraReader error " + text.substring(2));
+                throw new IllegalStateException("CameraReader error " + text.substring(2));
             if (text.startsWith("F ")) {
                 String[] fields = text.split(" ", 7);
                 int cam = Integer.parseInt(fields[1]);

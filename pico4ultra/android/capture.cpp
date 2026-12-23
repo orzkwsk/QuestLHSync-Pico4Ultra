@@ -5,13 +5,12 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
-#include <sys/system_properties.h>
 #include <sys/stat.h>
 #include <errno.h>
 #include <time.h>
 #include <unistd.h>
 
-// CameraReader's platform libc++ ABI on A9210, build 1786140970 only.
+// CameraReader's platform libc++ ABI as observed on A9210, build 1786140970.
 // The platform map borrows a single process-lifetime listener (empty shared_ptr owner).
 struct Preview {
     alignas(8) unsigned char bytes[152];
@@ -174,13 +173,6 @@ static int readCalibration(void *client, int (*set)(void *, const char *, const 
 }
 
 static int capture(bool calibrate) {
-    char value[PROP_VALUE_MAX];
-    __system_property_get("ro.product.model", value);
-    if (strcmp(value, "A9210"))
-        return 2;
-    __system_property_get("ro.build.version.incremental", value);
-    if (strcmp(value, "1786140970"))
-        return 2;
     void *tracking = dlopen("/system_ext/lib64/libtrackingclient.pxr.so", RTLD_NOW | RTLD_LOCAL);
     if (!tracking)
         return 3;

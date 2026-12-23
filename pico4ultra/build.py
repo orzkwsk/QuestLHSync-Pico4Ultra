@@ -52,7 +52,7 @@ def build(unity, recording, pc, output, keystore, release=False):
         if not release:
             tree = ET.parse(manifest)
             app = tree.find("application")
-            app.set("{http://schemas.android.com/apk/res/android}label", "PicoLHSync (debug)")
+            app.set("{http://schemas.android.com/apk/res/android}label", "PicoLHSync Unlimited (debug)")
             manifest = work / "AndroidManifest.xml"
             tree.write(manifest, encoding="utf-8")
             # aapt2 keeps relative activity and service names bound to the Java package.
@@ -67,7 +67,7 @@ def build(unity, recording, pc, output, keystore, release=False):
             apk.writestr("assets/pc.txt", str(pc or ""))
         aligned = work / "aligned.apk"
         run(tools / "zipalign.exe", "-p", "4", unsigned, aligned)
-        apk = output / ("PicoLHSync.apk" if release else "PicoLHSync-debug.apk")
+        apk = output / ("PicoLHSync-unlimited.apk" if release else "PicoLHSync-unlimited-debug.apk")
         signer = [java, "-jar", tools / "lib/apksigner.jar"]
         signed = work / "signed.apk"
         subprocess.run([*signer, "sign", "--ks", keystore, "--ks-key-alias", alias,
@@ -87,7 +87,7 @@ if __name__ == "__main__":
     keys = parser.add_mutually_exclusive_group()
     keys.add_argument("--keystore", type=Path, default=Path.home() / ".android/debug.keystore",
                       help="Debug keystore (alias androiddebugkey)")
-    keys.add_argument("--release-keystore", type=Path, help="Sign PicoLHSync.apk with the picolhsync key")
+    keys.add_argument("--release-keystore", type=Path, help="Sign PicoLHSync-unlimited.apk with the picolhsync key")
     args = parser.parse_args()
     build(args.android, args.recording, args.pc, args.out,
           args.release_keystore or args.keystore, release=args.release_keystore is not None)
