@@ -110,7 +110,10 @@ bool Optics::Load(const std::string &json, std::string *err) {
   // instead of silently interpreting [fx,fy,cx,cy] as Meta's [f,cx,cy].
   bool gxr_sensor = kind && kind->t == JVal::Str && kind->s == "galaxy_xr_sensor";
   bool gxr = gxr_sensor || (kind && kind->t == JVal::Str && kind->s == "galaxy_xr");
-  const JVal *cams = root.get(gxr ? "GxrCameraCalibration" : "CameraCalibration");
+  const JVal *device = root.get("Device");
+  const JVal *model = device ? device->get("DeviceType") : nullptr;
+  bool ultra = kind && kind->s == "pico" && model && model->s == "A9210";
+  const JVal *cams = root.get(ultra ? "PicoCameraCalibration" : gxr ? "GxrCameraCalibration" : "CameraCalibration");
   if (!cams || cams->t != JVal::Arr) { if (err) *err = "no CameraCalibration"; return false; }
   CamCal out[kMaxCam];
   int n = 0;
@@ -147,15 +150,26 @@ bool Optics::Load(const std::string &json, std::string *err) {
     for (int j = 0; j < 6; j++) k.k[j] = dc[j];
     k.p[0] = dc[6]; k.p[1] = dc[7];
     k.ir = sensor && sensor->t == JVal::Str && sensor->s == "OV7251" ? kIR : 1.0;
+    if (ultra) {
+      // Decode the on-device A9210 profile (see pico4ultra/calibration.py).
+      // Rotate IMU axes (up, left, back) into head axes (right, up, back).
+      for (int col = 0; col < 3; ++col) {
+        std::swap(k.R.m[0][col], k.R.m[1][col]);
+        k.R.m[0][col] *= -1;
+      }
+      k.t = {0.05 - k.t.y, k.t.x + 0.02, k.t.z - 0.04};
+      k.f /= 1 - 0.0058;
+      k.fy /= 1 - 0.0058;
+      k.cy -= 1;
+    }
     k.valid = true;
     n++;
   }
   if (!n) { if (err) *err = "no tracking camera calibration"; return false; }
   for (int i = 0; i < kMaxCam; i++) cams_[i] = out[i];
-  const JVal *dev = root.get("Device"), *type = dev ? dev->get("DeviceType") : nullptr;
-  device_ = type && type->t == JVal::Str ? type->s : "";
-  headset_ = gxr ? kGalaxyXR : kQuest;
-  exact_time_ = gxr_sensor;  // Backend converted QVR sensor BOOTTIME to daemon MONOTONIC.
+  device_ = model && model->t == JVal::Str ? model->s : "";
+  headset_ = ultra ? kPico4Ultra : gxr ? kGalaxyXR : kQuest;
+  exact_time_ = gxr_sensor || ultra;  // Capture timestamps already use the headset monotonic clock.
   return true;
 }
 
@@ -848,6 +862,48 @@ void Solver::Reset(const X4 &x) {
   last_id_ = -1e18;  // a new alignment: its stations' rotors are checked at the next step
 }
 
+void Solver::PrepareTimingTrial(const Solver &source) {
+  std::scoped_lock lock(m_, source.m_);
+  S_ = source.S_;
+  body_ = source.body_;
+  motion_ = source.motion_;
+  SetUltra(true);
+  SetDimDots(true);
+}
+
+double Solver::TimingResidual() {
+  std::vector<std::string> keys;
+  std::vector<V3> S, Z, p, z;
+  Stations(keys, S, Z);
+  Predict(x_, S, Z, p, z);
+  auto rays = GetRays(std::max(seen_ - ACQ_WIN, since_));
+  std::vector<double> errors;
+  for (size_t i = 0; i < rays.size(); ++i) {
+    int k;
+    double a;
+    Nearest(p, z, rays.O[i], rays.D[i], k, a);
+    if (a < INLIER && FromStation(rays.A[i], p[k], rays.O[i], dot_)) errors.push_back(a);
+  }
+  return errors.empty() ? kInf : Median(errors);
+}
+
+// Transfer the observations too: refining the winning transform against the
+// original pose times would immediately pull it back toward the wrong fit.
+void Solver::AdoptTimingTrial(Solver &winner) {
+  std::scoped_lock lock(m_, winner.m_);
+  rt_.swap(winner.rt_); rg_.swap(winner.rg_);
+  ro_.swap(winner.ro_); rd_.swap(winner.rd_);
+  rc_.swap(winner.rc_); rb_.swap(winner.rb_); ra_.swap(winner.ra_);
+  frames_.swap(winner.frames_);
+  Reset(winner.x_);
+  since_ = brk_;
+  seen_ = winner.seen_;
+  last_acq_ = winner.last_acq_;
+  has_acq_x_ = false;
+  stat_ = winner.stat_;
+  has_stat_ = true;
+}
+
 void Solver::Clear() {
   std::lock_guard<std::mutex> g(m_);
   rt_.clear(); rg_.clear(); ro_.clear(); rd_.clear(); rc_.clear(); rb_.clear(); ra_.clear();
@@ -1495,6 +1551,22 @@ bool Solver::Acquire(double now, X4 &best, int &bs, int &tight) {
   }
   if (!have) return false;
   CheckMirror(best, bs, S, Z, r, t, now);
+  if (acq_dim_ && IsUltra()) {
+    // A dim pair alone cannot establish a room. Require independent saturated
+    // observations of at least one station, and a resolved mirror at cold start.
+    if (!has_x_ && (amb_state_ == 4 || amb_state_ == 6)) return false;
+    std::vector<V3> p, z;
+    Predict(best, S, Z, p, z);
+    std::vector<int> flashes(S.size());
+    for (size_t n = 0; n < t.size(); ++n) {
+      if (!t.B[n]) continue;
+      int k;
+      double angle;
+      Nearest(p, z, t.O[n], t.D[n], k, angle);
+      if (angle < INLIER && FromStation(t.A[n], p[k], t.O[n], dot_)) ++flashes[k];
+    }
+    if (*std::max_element(flashes.begin(), flashes.end()) < TIGHT_N) return false;
+  }
   acq_x_ = best; has_acq_x_ = true;
   std::vector<int> c;
   Support(best, S, Z, t, TIGHT_DEG, c);
@@ -2832,6 +2904,8 @@ bool Sync::Seed(const std::map<std::string, V3> &raw, X4 &x, double &miss) {
   return true;
 }
 
+static constexpr double kUltraExposure = 0.025;
+
 bool Sync::SetCalibration(const std::string &json, std::string *err) {
   std::lock_guard<std::mutex> g(net_);
   if (!optics_.Load(json, err)) return false;
@@ -2840,7 +2914,11 @@ bool Sync::SetCalibration(const std::string &json, std::string *err) {
   if (!left_out.empty()) log_("cameras " + left_out + " left out: they look down, the base stations hang above");
   // a Quest's frame period is one of two, the other headsets' are learned from their frames
   grid_quest_ = optics_.headset() == Optics::kQuest && !cfg_.learn_grid;
-  solver_.SetDimDots(optics_.headset() == Optics::kFrame);
+  bool was_ultra = IsUltra();
+  solver_.SetUltra(optics_.headset() == Optics::kPico4Ultra);
+  solver_.SetDimDots(optics_.headset() == Optics::kFrame || IsUltra());
+  if (was_ultra != IsUltra() && !cfg_.arrival_clock && !timing_learned_)
+    expo_ = IsUltra() ? kUltraExposure : kExpoDefault;
   grid_ = FrameGrid(grid_quest_);
   grid_logged_.clear();
   return true;
@@ -2931,14 +3009,23 @@ void Sync::ApplyTiming() {
     timing_learned_ = true;
     log_(Fmt("timing for %s: %.1f ms (learned before)", streamer_.c_str(), it->second * 1000));
   } else {
-    expo_ = cfg_.arrival_clock ? kExpoArrival : kExpoDefault;
+    expo_ = cfg_.arrival_clock ? kExpoArrival : IsUltra() ? kUltraExposure : kExpoDefault;
     timing_learned_ = false;
   }
 }
 
 // the sightings, the fit and what hung on them: gone, the lighthouse devices uncorrected until the next acquisition
 void Sync::ClearAlignment() {
-  solver_.Clear();
+  {
+    std::lock_guard<std::mutex> g(net_);
+    solver_.Clear();
+    if (IsUltra() || !timing_trials_.empty()) {
+      timing_trials_.clear();
+      timing_ = Timing{};
+      waiting_.clear();
+      locked_ = false;
+    }
+  }
   {
     std::lock_guard<std::mutex> g(st_m_);
     last_st_ = StepStat();
@@ -2958,7 +3045,7 @@ void Sync::ForceRecalibrate() {
   seeded_ = true;
   {
     std::lock_guard<std::mutex> g(st_m_);
-    timings_.clear();
+    if (!IsUltra()) timings_.clear();
     ApplyTiming();
   }
   // an automatic reference frame is pinned again from SteamVR's stations as they are now (and its level found again);
@@ -2978,7 +3065,8 @@ void Sync::ForceRecalibrate() {
   }
   SaveState(X4{}, {}, true);  // the saved alignment goes too, or a restart would seed from it
   Rec(last_step_, "I recalibrate");
-  log_("force recalibrate: everything learned about the alignment is dropped, starting over");
+  log_(Fmt("force recalibrate: alignment cleared, starting at %.1f ms%s", expo_.load() * 1000,
+           timing_learned_ ? " (learned)" : ""));
 }
 
 void Sync::OnHmdPose(double t, const Quat &q, V3 p) {
@@ -3143,7 +3231,12 @@ void Sync::OnLine(double pc, const char *line) {
     V3 lp;
     double lt;
     const Shot &f = waiting_.front();
-    if (!(pc - f.pc >= kPoseWait || (poses_.Latest(lp, &lt) && lt > f.t))) break;
+    // A negative offset needs a pose later than the image. Wait until all
+    // candidates can interpolate the same frame without extrapolating.
+    double latest = f.t;
+    if (IsUltra() && f.have_lag && !timing_trials_.empty())
+      latest = std::max(latest, f.grid_pc - timing_trials_.begin()->first);
+    if (!(pc - f.pc >= kPoseWait || (poses_.Latest(lp, &lt) && lt > latest))) break;
     Use(f);
     waiting_.pop_front();
   }
@@ -3176,10 +3269,24 @@ void Sync::Use(const Shot &f) {
   if (still) { spots_.still += nb; return; }
   M3 Rc;
   V3 tc;
-  if (have_lag && w <= kWmax && optics_.Pose(cam, Rc, tc)) solver_.AddFrame(t, hg, cam, p + R * tc, R * Rc);
+  bool frame = have_lag && optics_.Pose(cam, Rc, tc);
+  if (frame && w <= kWmax) solver_.AddFrame(t, hg, cam, p + R * tc, R * Rc);
+  struct View { Solver *solver; double t; M3 R; V3 p; };
+  std::vector<View> views;
+  if (IsUltra() && have_lag && !timing_trials_.empty()) {
+    views.reserve(timing_trials_.size());
+    for (auto &kv : timing_trials_) {
+      View v{&kv.second, grid_pc - kv.first};
+      double speed;
+      if (!poses_.At(v.t, v.R, v.p) || !poses_.Speed(v.t, speed) || speed > kWmax || poses_.Still(v.t)) continue;
+      if (frame) v.solver->AddFrame(v.t, hg, cam, v.p + v.R * tc, v.R * Rc);
+      views.push_back(v);
+    }
+  }
   for (const Spot &b : bl) {
     int x10 = b.x10, y10 = b.y10, npx = b.npx;
     if (npx > kMaxPx) { spots_.big++; continue; }
+    if (IsUltra() && b.peak < kBright && (npx < 6 || b.peak < 100)) { spots_.dim++; continue; }
     V3 o, d, o1, d1, o2, d2;
     if (!optics_.Ray(cam, x10 / 10.0 - 0.5, y10 / 10.0 - 0.5, o, d)) { spots_.other++; continue; }
     double sr = 0;
@@ -3195,6 +3302,7 @@ void Sync::Use(const Shot &f) {
     if (w > kWmax) { spots_.fast++; continue; }
     bool bright = b.peak >= kBright;
     solver_.Add(t, p + R * o, R * d, hg, cam, bright, sr);  // dim ones too: they tell when the room is too light
+    for (auto &v : views) v.solver->Add(v.t, v.p + v.R * o, v.R * d, hg, cam, bright, sr);
     if (bright || solver_.starved()) spots_.used++;
     else spots_.dim++;
   }
@@ -3474,6 +3582,54 @@ static bool TwoFit(bool has_x, const StepStat &st) {
   return c.size() >= 2 && c[c.size() - 2] >= 10;
 }
 
+StepStat Sync::StepWithTiming(double now) {
+  if (!IsUltra() || cfg_.arrival_clock || solver_.has_x()) {
+    if (!timing_trials_.empty()) {
+      std::lock_guard<std::mutex> g(net_);
+      timing_trials_.clear();
+    }
+    return solver_.Step(now);
+  }
+  const double current = expo_;
+  {
+    std::lock_guard<std::mutex> g(net_);
+    for (double offset : {-0.015, -0.010, 0.0, 0.015, kUltraExposure}) {
+      if (std::abs(offset - current) < 0.002) continue;
+      timing_trials_.try_emplace(offset, [](const std::string &) {}, 1, std::map<std::string, V3>{});
+    }
+  }
+  // Each candidate runs the complete acquisition gates independently. Never
+  // combine support from different timestamps of the same camera flash.
+  StepStat best = solver_.Step(now);
+  Solver *winner = solver_.has_x() ? &solver_ : nullptr;
+  double offset = current;
+  for (auto &kv : timing_trials_) {
+    Solver &trial = kv.second;
+    trial.PrepareTimingTrial(solver_);
+    StepStat st = trial.Step(now);
+    if (!trial.has_x()) continue;
+    int lead = st.acq_sa + st.acq_tight - best.acq_sa - best.acq_tight;
+    if (winner && (lead < 0 || (lead == 0 && trial.TimingResidual() >= winner->TimingResidual()))) continue;
+    winner = &trial;
+    best = st;
+    offset = kv.first;
+  }
+  if (!winner) return best;
+  {
+    std::lock_guard<std::mutex> g(net_);
+    if (winner != &solver_) {
+      solver_.AdoptTimingTrial(*winner);
+      expo_ = offset;
+      timing_learned_ = false;  // provisional until Timing::Estimate verifies both turn directions
+      waiting_.clear();
+    }
+    timing_trials_.clear();
+  }
+  log_(Fmt("A9210 acquired: %.1f ms (started %.1f), support %d, tight %d, yaw %+.2f",
+           offset * 1000, current * 1000, best.acq_sa, best.acq_tight, solver_.x()[0] * kDeg));
+  return best;
+}
+
 Transform Sync::Tick(double now) {
   ApplyHeadset();
   if (now - last_step_ >= 1.0) {
@@ -3489,6 +3645,7 @@ Transform Sync::Tick(double now) {
       double gap, dy;
       poses_.brk_jump(gap, dy);
       solver_.PoseBreak(poses_.brk_t(), gap < kBrkJumpGap ? dy : NAN);
+      for (auto &kv : timing_trials_) kv.second.PoseBreak(poses_.brk_t(), gap < kBrkJumpGap ? dy : NAN);
       log_("HMD pose break (" + poses_.brk_what() + "): older sightings dropped, acquiring");
     }
     std::map<std::string, std::pair<V3, M3>> raw;
@@ -3588,7 +3745,7 @@ Transform Sync::Tick(double now) {
         log_("saved stations don't fit: acquiring");
       }
     }
-    StepStat st = solver_.Step(now);
+    StepStat st = StepWithTiming(now);
     bool reset = solver_.resets() != resets_seen_;
     if (reset) { resets_seen_ = solver_.resets(); lock_time_ = now; }
     // locked: two stations have 10 sightings that fit. It holds while one still has: a station out of view for WIN

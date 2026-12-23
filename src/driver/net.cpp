@@ -69,6 +69,7 @@ std::string QuestFamily(const std::string &text) {
   auto has = [&](const char *k) { return s.find(k) != std::string::npos; };
   if (has("questpro") || has("seacliff")) return "Quest Pro";
   if (has("quest3") || has("eureka") || has("panther")) return "Quest 3";
+  if (has("a9210") || has("pico4ultra")) return "PICO 4 Ultra";
   if (has("steamframe") || has("deckard")) return "Steam Frame";
   return "";
 }

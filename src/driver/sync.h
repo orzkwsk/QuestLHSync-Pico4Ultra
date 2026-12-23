@@ -151,7 +151,7 @@ class Optics {
   bool Used(int cam) const { return cam >= 0 && cam < kMaxCam && cams_[cam].valid && cams_[cam].use; }  // sightings count
   std::string Unused() const;  // "0, 1": the calibrated cameras left out, "" for none
   const std::string &device() const { return device_; }       // "Seacliff" (Quest Pro), "Eureka" (Quest 3), ...
-  enum Headset { kQuest, kFrame, kGalaxyXR };
+  enum Headset { kQuest, kFrame, kGalaxyXR, kPico4Ultra };
   Headset headset() const { return headset_; }     // whose calibration it is
   bool exact_time() const { return exact_time_; }  // frame times are the frames' own, no poll lag to take off
 
@@ -323,6 +323,9 @@ class Solver {
   using MotionFn = std::function<double(const X4 &, double &)>;
   void SetMotion(MotionFn f) { motion_ = std::move(f); }
   void Reset(const X4 &x);
+  void PrepareTimingTrial(const Solver &source);
+  void AdoptTimingTrial(Solver &winner);
+  double TimingResidual();
   void Clear();  // forgets the sightings, the alignment and what hung on them; the stations stay (Sync::ForceRecalibrate)
   // g: the frame's time on the headset's clock (NaN until the frame grid is known)
   void Add(double t, V3 o, V3 d, double g, int cam, bool bright, double sr);
@@ -337,6 +340,8 @@ class Solver {
   void PoseBreak(double t, double dy = 0);  // dy: how far up the headset space moved (m), NAN if unknown
   StepStat Step(double now);
   bool has_x() const { return has_x_; }
+  void SetUltra(bool on) { ultra_ = on; }
+  bool IsUltra() const { return ultra_; }
   void SetDimDots(bool on) { dim_dots_ = on; }  // see dim_dots_
   bool starved() const { return starved_; }
   double dot_size() const { return dot_; }  // sr * m (see FromStation)
@@ -407,6 +412,7 @@ class Solver {
   double dot_said_ = 0;
   bool Starved(const Rays &r) const;
   bool OnLamp(const X4 &x, const Rays &r, std::string &which) const;
+  std::atomic<bool> ultra_{false};
   // the Steam Frame: its cameras seldom see a base station's dot saturate (a recording: 95% of the sightings of the
   // stations dim, while the bright spots were mostly other lights), so the dim ones always count, as in a room too light
   // (Starved)
@@ -484,6 +490,7 @@ class Sync {
   Sync(SyncConfig cfg, LogFn log);
   ~Sync();
   // headset
+  bool IsUltra() const { return solver_.IsUltra(); }
   bool SetCalibration(const std::string &json, std::string *err);
   void OnLine(double pc, const char *line);                         // lhsight lines
   void OnPing(double pc_send, double pc_recv, double hs) { std::lock_guard<std::mutex> g(net_); clock_.AddPing(pc_send, pc_recv, hs); }
@@ -550,6 +557,9 @@ class Sync {
   StationsFile sfile_;
   Frame frame_;
   Solver solver_;
+  // Only Tick changes membership, under net_ so Use can feed the same frames.
+  std::map<double, Solver> timing_trials_;
+  StepStat StepWithTiming(double now);
   Timing timing_;
   std::atomic<double> expo_{kExpoDefault};
   std::atomic<bool> timing_learned_{false};

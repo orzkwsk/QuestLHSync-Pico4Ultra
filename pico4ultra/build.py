@@ -1,0 +1,68 @@
+"""Build PicoLHSync with Unity's Android toolchain."""
+import argparse
+import ipaddress
+from pathlib import Path
+import subprocess
+import tempfile
+import zipfile
+
+from calibration import encode
+
+ROOT = Path(__file__).resolve().parent / "android"
+
+
+def run(*args):
+    subprocess.run(args, check=True)
+
+
+def build(unity, recording, pc, output, keystore):
+    calibration = encode(recording) if recording else None
+    sdk = unity / "SDK"
+    tools = sdk / "build-tools/32.0.0"
+    jar = sdk / "platforms/android-32/android.jar"
+    jdk = unity / "OpenJDK/bin"
+    java = jdk / "java.exe"
+    clang = unity / "NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/clang++.exe"
+    if not keystore.is_file():
+        raise FileNotFoundError(f"Android debug keystore required: {keystore}")
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        classes, dex = work / "classes", work / "dex"
+        classes.mkdir()
+        dex.mkdir()
+        run(clang, "--target=aarch64-linux-android29", "-std=c++17", "-O3", "-fno-strict-aliasing",
+            "-Wall", "-Wextra", "-Werror", "-fno-exceptions", "-fno-rtti", "-nostdlib++", "-s",
+            ROOT / "capture.cpp", "-ldl", "-o", work / "capture")
+        run(jdk / "javac.exe", "-encoding", "UTF-8", "--release", "8", "-classpath",
+            jar, "-d", classes, *sorted(ROOT.glob("*.java")))
+        run(java, "-cp", tools / "lib/d8.jar", "com.android.tools.r8.D8", "--lib", jar, "--min-api",
+            "29", "--output", dex, *sorted(classes.rglob("*.class")))
+        unsigned = work / "unsigned.apk"
+        run(tools / "aapt2.exe", "link", "-I", jar, "--manifest", ROOT / "AndroidManifest.xml", "-o", unsigned)
+        with zipfile.ZipFile(unsigned, "a", zipfile.ZIP_DEFLATED) as apk:
+            apk.write(dex / "classes.dex", "classes.dex")
+            apk.write(work / "capture", "assets/capture")
+            apk.write(ROOT.parents[1] / "LICENSE", "assets/LICENSE.QuestLHSync")
+            if calibration:
+                apk.writestr("assets/calibration.json", calibration)
+            apk.writestr("assets/pc.txt", str(pc or ""))
+        aligned = work / "aligned.apk"
+        run(tools / "zipalign.exe", "-p", "4", unsigned, aligned)
+        apk = output / "PicoLHSync.apk"
+        signer = [java, "-jar", tools / "lib/apksigner.jar"]
+        run(*signer, "sign", "--ks", keystore, "--ks-key-alias", "androiddebugkey",
+            "--ks-pass", "pass:android", "--v4-signing-enabled", "false", "--out", apk, aligned)
+        run(*signer, "verify", apk)
+        print(apk)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--android", type=Path, required=True, help="Unity AndroidPlayer directory")
+    parser.add_argument("--recording", type=Path, help="Preconfigure for one A9210 instead of calibrating on device")
+    parser.add_argument("--pc", type=ipaddress.IPv4Address, default=None, help="Initial allowed PC IPv4")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--keystore", type=Path, default=Path.home() / ".android/debug.keystore")
+    args = parser.parse_args()
+    build(args.android, args.recording, args.pc, args.out, args.keystore)

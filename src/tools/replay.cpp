@@ -106,6 +106,8 @@ int main(int argc, char **argv) {
       int dev;
       double v[3];
       if (sscanf(rest, "%d %lf %lf %lf", &dev, &v[0], &v[1], &v[2]) == 4) sync.OnBodyPose(dev, pc, V3{v[0], v[1], v[2]});
+    } else if (kind == 'I' && strcmp(rest, "recalibrate") == 0) {
+      sync.ForceRecalibrate();
     } else if (kind == 'Q') {  // QuestLHSync recordings: clock round trips "Q pc_send pc_recv hs"
       double a, b, h;
       if (sscanf(rest, "%lf %lf %lf", &a, &b, &h) == 3) sync.OnPing(a, b, h);

@@ -118,6 +118,10 @@ static std::atomic<double> g_unplaced{0};      // when a controller or tracker f
 constexpr double kHideFor = 20;                // s from then, at most
 struct StationPose {
   char serial[32];
+  // A static reference may only be announced before device classification.
+  bool has_initial = false;
+  V3 initial_p;
+  M3 initial_R;
   int cls;
   std::atomic<int> channel;  // 0 unknown
   std::atomic<uint32_t> seq;
@@ -292,7 +296,7 @@ static std::string GetStr(vr::PropertyContainerHandle_t c, vr::ETrackedDevicePro
 static std::string StreamerName(const std::string &driver) {
   static const char *const names[][2] = {{"oculus_virtualdesktop", "Virtual Desktop"}, {"oculus", "Quest Link"},
                                          {"creolecast", "CreoleCast"}, {"vrlink", "Steam Link"},
-                                         {"alvr_server", "ALVR"}};
+                                         {"alvr_server", "ALVR"}, {"pico", "PICO Connect"}};
   for (auto &n : names)
     if (driver == n[0]) return n[1];
   return driver;
@@ -381,6 +385,31 @@ class Provider : public vr::IServerTrackedDeviceProvider {
       if (sys == "lighthouse") {
         Copy(g_dev[i].serial, sizeof g_dev[i].serial, serial);
         g_dev[i].cls = cls;
+        // Some Lighthouse drivers only publish static references at startup,
+        // before RunFrame has identified them. Read the unmodified pose once
+        // before publishing the kind. Later callbacks remain authoritative.
+        if (cls == vr::TrackedDeviceClass_TrackingReference) {
+          vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount]{};
+          vr::VRServerDriverHost()->GetRawTrackedDevicePoses(0, poses, vr::k_unMaxTrackedDeviceCount);
+          const auto &pose = poses[i];
+          if (pose.bDeviceIsConnected && pose.bPoseIsValid && pose.eTrackingResult == vr::TrackingResult_Running_OK) {
+            const auto &m = pose.mDeviceToAbsoluteTracking.m;
+            M3 r;
+            bool valid = true;
+            for (int a = 0; a < 3; ++a) {
+              for (int b = 0; b < 3; ++b) r.m[a][b] = m[a][b];
+              valid &= std::isfinite(m[a][3]);
+            }
+            if (valid && norm(cross(r.col(0), r.col(1)) - r.col(2)) < 0.01 &&
+                std::abs(norm(r.col(0)) - 1) < 0.01 && std::abs(norm(r.col(1)) - 1) < 0.01 &&
+                std::abs(norm(r.col(2)) - 1) < 0.01) {
+              auto &d = g_dev[i];
+              d.initial_p = {m[0][3], m[1][3], m[2][3]};
+              d.initial_R = r;
+              d.has_initial = true;
+            }
+          }
+        }
         g_kind[i] = kLighthouse;
         Log(Fmt("device %u: %s %s (%s) -> moved", i, sys.c_str(), serial.c_str(), model.c_str()));
         if (cls == vr::TrackedDeviceClass_TrackingReference) ReadChannel(i);
@@ -388,7 +417,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         continue;
       }
       if (cls == vr::TrackedDeviceClass_HMD && g_hmd.load() < 0) {
-        // a Quest Pro, 3, 3S or a Steam Frame, whoever streams it: Link, Air Link, Virtual Desktop, ALVR, Steam Link,
+        // a Quest Pro, 3, 3S, PICO 4 Ultra or a Steam Frame, whoever streams it: Link, Air Link, Virtual Desktop, ALVR, Steam Link,
         // CreoleCast, ...
         std::string family;
         for (const std::string &p : {model, GetStr(c, vr::Prop_RenderModelName_String), serial,
@@ -418,13 +447,13 @@ class Provider : public vr::IServerTrackedDeviceProvider {
           hmd_system_ = StreamerName(sys);
           g_sync->SetStreamer(sys);
           Log(Fmt("HMD %u: %s via %s%s", i, hmd_model_.c_str(), hmd_system_.c_str(), !family.empty() || !any_hmd_ ? "" :
-                  " - not named a Quest Pro, 3, 3S or Steam Frame, used because anyHmd is set"));
+                  " - not named a Quest Pro, 3, 3S, PICO 4 Ultra or Steam Frame, used because anyHmd is set"));
           continue;
         }
         std::lock_guard<std::mutex> g(hmd_m_);
         hmd_model_ = model.empty() ? "headset" : model;
         hmd_system_ = StreamerName(sys);
-        Log(Fmt("HMD %u: %s via %s isn't a Quest Pro, 3, 3S or Steam Frame: idle", i, hmd_model_.c_str(),
+        Log(Fmt("HMD %u: %s via %s isn't a Quest Pro, 3, 3S, PICO 4 Ultra or Steam Frame: idle", i, hmd_model_.c_str(),
                 hmd_system_.c_str()));
       }
       g_kind[i] = kOther;
@@ -578,6 +607,10 @@ class Provider : public vr::IServerTrackedDeviceProvider {
       if (g_kind[i].load() != kLighthouse || g_dev[i].cls != vr::TrackedDeviceClass_TrackingReference) continue;
       StationPose &d = g_dev[i];
       if (int ch = d.channel.load()) chans[d.serial] = ch;
+      if (g_sync->IsUltra() && d.has_initial && d.seq.load() == 0) {
+        raw[d.serial] = {d.initial_p, d.initial_R};
+        continue;
+      }
       for (int tries = 0; tries < 8; tries++) {
         uint32_t s = d.seq.load(std::memory_order_acquire);
         if (s == 0 || (s & 1)) { Sleep(0); continue; }
