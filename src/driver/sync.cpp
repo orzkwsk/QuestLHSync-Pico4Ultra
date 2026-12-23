@@ -863,6 +863,7 @@ void Solver::Reset(const X4 &x) {
   anchor_ = x; has_anchor_ = true;
   id_said_.clear();
   last_id_ = -1e18;  // a new alignment: its stations' rotors are checked at the next step
+  trial_ = false;
 }
 
 void Solver::PrepareTimingTrial(const Solver &source) {
@@ -879,7 +880,7 @@ double Solver::TimingResidual() {
   std::vector<V3> S, Z, p, z;
   Stations(keys, S, Z);
   Predict(x_, S, Z, p, z);
-  auto rays = GetRays(std::max(seen_ - ACQ_WIN, since_));
+  auto rays = GetRays(std::max(seen_ - AcqWindow(), since_));
   std::vector<double> errors;
   for (size_t i = 0; i < rays.size(); ++i) {
     int k;
@@ -897,6 +898,7 @@ void Solver::AdoptTimingTrial(Solver &winner) {
   rt_.swap(winner.rt_); rg_.swap(winner.rg_);
   ro_.swap(winner.ro_); rd_.swap(winner.rd_);
   rc_.swap(winner.rc_); rb_.swap(winner.rb_); ra_.swap(winner.ra_);
+  lt_.swap(winner.lt_); lo_.swap(winner.lo_); ld_.swap(winner.ld_);
   frames_.swap(winner.frames_);
   Reset(winner.x_);
   since_ = brk_;
@@ -907,12 +909,19 @@ void Solver::AdoptTimingTrial(Solver &winner) {
   has_stat_ = true;
 }
 
+void Solver::Seed(const X4 &x) {
+  Reset(x);
+  trial_ = IsUltra();
+}
+
 void Solver::Clear() {
   std::lock_guard<std::mutex> g(m_);
   rt_.clear(); rg_.clear(); ro_.clear(); rd_.clear(); rc_.clear(); rb_.clear(); ra_.clear();
+  lt_.clear(); lo_.clear(); ld_.clear();
   frames_.clear();
-  has_x_ = has_anchor_ = has_acq_x_ = false;
+  has_x_ = has_anchor_ = has_acq_x_ = trial_ = false;
   x_ = anchor_ = acq_x_ = X4{};
+  astray_said_ = -1e18;
   since_ = brk_ = last_acq_ = seen_ = last_id_ = last_layout_ = -1e18;
   id_said_.clear();
   stat_ = StepStat();
@@ -930,6 +939,11 @@ void Solver::Add(double t, V3 o, V3 d, double gt, int cam, bool bright, double s
   std::lock_guard<std::mutex> g(m_);
   rt_.push_back(t); ro_.push_back(o); rd_.push_back(d); rg_.push_back(gt); rc_.push_back(cam); rb_.push_back(bright);
   ra_.push_back((float)sr);
+}
+
+void Solver::AddSteady(double t, V3 o, V3 d) {
+  std::lock_guard<std::mutex> g(m_);
+  lt_.push_back(t); lo_.push_back(o); ld_.push_back(d);
 }
 
 void Solver::Replace(double from, const std::vector<double> &T, const std::vector<V3> &O, const std::vector<V3> &D,
@@ -994,6 +1008,33 @@ Solver::Rays Solver::GetRays(double t0) {
   r.B.assign(rb_.begin() + j, rb_.end());
   r.A.assign(ra_.begin() + j, ra_.end());
   return r;
+}
+
+Solver::Rays Solver::GetSteady(double t0) {
+  if (!IsUltra()) return {};
+  std::lock_guard<std::mutex> g(m_);
+  if (!lt_.empty() && lt_.front() < lt_.back() - kKeep) {
+    size_t j = std::lower_bound(lt_.begin(), lt_.end(), lt_.back() - kKeep) - lt_.begin();
+    lt_.erase(lt_.begin(), lt_.begin() + j);
+    lo_.erase(lo_.begin(), lo_.begin() + j);
+    ld_.erase(ld_.begin(), ld_.begin() + j);
+  }
+  Rays r;
+  size_t j = std::lower_bound(lt_.begin(), lt_.end(), t0) - lt_.begin();
+  r.T.assign(lt_.begin() + j, lt_.end());
+  r.O.assign(lo_.begin() + j, lo_.end());
+  r.D.assign(ld_.begin() + j, ld_.end());
+  return r;
+}
+
+void Solver::LampVeto(const X4 &x, const std::vector<V3> &S, const std::vector<V3> &Z, const Rays &rays,
+                      const Rays &lamps, double gate, std::vector<int> &cnt) const {
+  if (!lamps.size() || cnt.size() != S.size()) return;
+  std::vector<int> lc, rc;  // unthinned, both: a lamp's sightings pile up in few cells, as its leaks do
+  Support(x, S, Z, lamps, gate, lc);
+  Support(x, S, Z, rays, gate, rc);
+  for (size_t k = 0; k < cnt.size(); k++)
+    if (lc[k] >= kLampVetoMin && lc[k] >= kLampVetoRatio * rc[k]) cnt[k] = 0;
 }
 
 void Solver::Stations(std::vector<std::string> &keys, std::vector<V3> &S, std::vector<V3> &Z) const {
@@ -1497,15 +1538,18 @@ static int SecondBest(const int *c, size_t K) {  // Solver::Score's: all but the
   return sum - best;
 }
 
-// best hypothesis from scratch on the last ACQ_WIN s: score = thinned support, tight = the same within TIGHT_DEG
+static double Apart(const X4 &a, const X4 &b, const std::vector<V3> &S);
+
+// best hypothesis from scratch on the acquisition window: score = thinned support, tight = the same within TIGHT_DEG
 bool Solver::Acquire(double now, X4 &best, int &bs, int &tight) {
   std::vector<std::string> keys;
   std::vector<V3> S, Z;
   Stations(keys, S, Z);
-  Rays all = GetRays(std::max(now - ACQ_WIN, since_)), r = Bright(all);
+  Rays all = GetRays(std::max(now - AcqWindow(), since_)), r = Bright(all);
   acq_dim_ = r.size() == all.size() && std::count(all.B.begin(), all.B.end(), 0) > 0;
   if (S.size() < 2 || r.size() < 30) return false;
   Rays t = Thin(r);
+  Rays lamps = GetSteady(std::max(now - AcqWindow(), since_));
   std::vector<X4> H;
   Hypotheses(t, S, H);
   std::vector<X4> cand;
@@ -1532,6 +1576,11 @@ bool Solver::Acquire(double now, X4 &best, int &bs, int &tight) {
     std::vector<int> all(t.size()), c2;
     for (size_t i = 0; i < all.size(); i++) all[i] = (int)i;
     BatchSupport(top, S, Z, t, all, 1.5, c2);
+    if (lamps.size()) for (size_t h = 0; h < top.size(); h++) {
+      std::vector<int> c(c2.begin() + h * K, c2.begin() + (h + 1) * K);
+      LampVeto(top[h], S, Z, r, lamps, 1.5, c);
+      std::copy(c.begin(), c.end(), c2.begin() + h * K);
+    }
     std::vector<size_t> o2(top.size());
     for (size_t i = 0; i < o2.size(); i++) o2[i] = i;
     size_t n2 = std::min<size_t>(5, o2.size());
@@ -1541,6 +1590,7 @@ bool Solver::Acquire(double now, X4 &best, int &bs, int &tight) {
   }
   bs = -1;
   bool have = false;
+  std::vector<std::pair<X4, int>> scored;
   for (X4 x : cand) {
     for (double gate : {1.5, 0.6}) {
       FitR f = Fit(x, S, Z, r, now, gate, nullptr);
@@ -1549,10 +1599,26 @@ bool Solver::Acquire(double now, X4 &best, int &bs, int &tight) {
     }
     std::vector<int> c;
     Support(x, S, Z, t, INLIER, c);
+    LampVeto(x, S, Z, r, lamps, INLIER, c);
     int sc = Score(c);
+    if (IsUltra() && body_) scored.push_back({x, sc});
     if (sc > bs) { best = x; bs = sc; have = true; }
   }
   if (!have) return false;
+  // A well-separated fit with at least half the support can resolve an implausible body position.
+  if (IsUltra() && body_) {
+    double db = body_(best);
+    if (std::isfinite(db) && db > kBodyAstrayPico) {
+      int as = -1;
+      X4 alt{};
+      for (auto &e : scored) {
+        if (2 * e.second < bs || e.second <= as || Apart(e.first, best, S) < 1.0) continue;
+        double d = body_(e.first);
+        if (std::isfinite(d) && d <= kBodyAstrayPico) { alt = e.first; as = e.second; }
+      }
+      if (as >= 0) { best = alt; bs = as; }
+    }
+  }
   CheckMirror(best, bs, S, Z, r, t, now);
   if (acq_dim_ && IsUltra()) {
     // A dim pair alone cannot establish a room. Require independent saturated
@@ -1573,6 +1639,7 @@ bool Solver::Acquire(double now, X4 &best, int &bs, int &tight) {
   acq_x_ = best; has_acq_x_ = true;
   std::vector<int> c;
   Support(best, S, Z, t, TIGHT_DEG, c);
+  LampVeto(best, S, Z, r, lamps, TIGHT_DEG, c);
   tight = Score(c);
   return true;
 }
@@ -1607,10 +1674,11 @@ int Solver::ThinnedScore(const X4 &x, double now) {
   std::vector<std::string> keys;
   std::vector<V3> S, Z;
   Stations(keys, S, Z);
-  Rays t = Thin(Bright(GetRays(std::max(now - ACQ_WIN, since_))));
+  Rays b = Bright(GetRays(std::max(now - AcqWindow(), since_))), t = Thin(b);
   if (!t.size()) return 0;
   std::vector<int> c;
   Support(x, S, Z, t, INLIER, c);
+  LampVeto(x, S, Z, b, GetSteady(std::max(now - AcqWindow(), since_)), INLIER, c);
   return Score(c);
 }
 
@@ -1645,7 +1713,9 @@ int Solver::BodyFavours(const X4 &a, const X4 &b, double &da, double &db, std::s
     how_motion = Fmt("the lighthouse devices worn or held move with the head one way (%+.2f against %+.2f)",
                      std::max(ma, mb), std::min(ma, mb));
   }
-  if (std::isfinite(da) && std::isfinite(db) && std::min(da, db) < kBodyNear && std::fabs(da - db) > kBodyGap) {
+  const double lo = std::min(da, db), hi = std::max(da, db);
+  const bool apart = hi - lo > kBodyGap || (IsUltra() && hi - lo > kBodyGapPico && hi >= 2 * lo);
+  if (std::isfinite(da) && std::isfinite(db) && lo < kBodyNear && apart) {
     by_place = da < db ? 1 : 2;
     how_place = Fmt("the lighthouse devices worn or held stay near the head one way (%s from it, %s the other way)",
                     Meters(std::min(da, db)).c_str(), Meters(std::max(da, db)).c_str());
@@ -2251,7 +2321,7 @@ StepStat Solver::Step(double /*now*/) {
     return st;
   }
   double now = seen_ = newest;
-  starved_ = Starved(GetRays(std::max(now - ACQ_WIN, since_)));
+  starved_ = Starved(GetRays(std::max(now - AcqWindow(), since_)));
   StepStat st;
   std::vector<double> sz;  // sr * m
   int big = 0;
@@ -2282,6 +2352,7 @@ StepStat Solver::Step(double /*now*/) {
       st.cond = f.cond;
       std::vector<int> cnt;
       Support(x_, S, Z, r, INLIER, cnt);
+      LampVeto(x_, S, Z, r, GetSteady(std::max(now - WIN, since_)), INLIER, cnt);
       Predict(x_, S, Z, P, Zq);
       std::vector<double> in;
       for (size_t n = 0; n < r.size(); n++) {
@@ -2313,10 +2384,16 @@ StepStat Solver::Step(double /*now*/) {
     CheckLayout(keys, S, Z);
   }
   bool locked = false;
+  int held = 0;
   if (has_x_ && st.has_per) {
     std::vector<int> c;
     for (auto &kv : st.per) c.push_back(kv.second);
-    locked = Score(c) >= 10;
+    held = Score(c);
+    locked = held >= 10;
+  }
+  if (trial_ && locked) {
+    trial_ = false;
+    log_(Fmt("the saved alignment holds: this session's sightings bear it out (support %d)", held));
   }
   if (has_x_ && locked && st.cond) {  // the height the fit holds, by time
     double dt = std::min(now - held_t_, 2.0);
@@ -2350,10 +2427,22 @@ StepStat Solver::Step(double /*now*/) {
       int k = acq_dim_ ? 2 : 1;  // dim rays: other lights line up with a wrong alignment more easily
       double dn, dc;
       std::string how;
-      bool far = has_x_ && !acq_forced_ && Apart(xa, x_, S) > 1.0;
+      // a seed on trial is no fit of this session's: a candidate far from it is weighed as if there were none
+      bool far = has_x_ && !trial_ && !acq_forced_ && Apart(xa, x_, S) > 1.0;
       int fav = far ? BodyFavours(xa, x_, dn, dc, how) : 0;
-      int need = far && !fav ? 2 * ACQ : ACQ;
-      bool enough = sa >= k * need || tight >= k * TIGHT_N || (acq_forced_ && sa >= k * ACQ / 2);
+      // Tight sightings can also come from assigning a real laser to the wrong station.
+      int need = far && !fav ? 2 * ACQ : ACQ, need_t = far && !fav && IsUltra() ? 2 * TIGHT_N : TIGHT_N;
+      // nothing of this session's to weigh it against: the worn or held devices far from the head say it's wrong
+      double da = IsUltra() && !far && (!has_x_ || trial_) && body_ ? body_(xa) : NAN;
+      bool astray = std::isfinite(da) && da > kBodyAstrayPico;
+      if (astray) { need *= kAstrayMul; need_t *= kAstrayMul; }
+      bool enough = sa >= k * need || tight >= k * need_t || (acq_forced_ && sa >= k * ACQ / 2);
+      if (astray && !enough && (sa >= k * ACQ || tight >= k * TIGHT_N) && now - astray_said_ > 60) {
+        astray_said_ = now;
+        log_(Fmt("acquisition: yaw %+.1f deg (support %d, %d within %.1f deg) would do, but it puts the lighthouse "
+                 "devices worn or held %.1f m from the head: it takes %d", xa[0] * kDeg, sa, tight, TIGHT_DEG, da,
+                 k * need));
+      }
       // The height decides first: a candidate off the kept height doesn't take over without the worn devices for it
       // (lamps line up with a wrong alignment at any height; a head that sat still leaves the held fit's thinned
       // support a handful), and if a wrong fit got in, one at the kept height takes it back on plain support
@@ -2361,8 +2450,10 @@ StepStat Solver::Step(double /*now*/) {
       bool kept = KeptHeight(hk);
       bool off_a = kept && std::fabs(xa[2] - hk) > kHeightTol, off_c = kept && has_x_ && std::fabs(x_[2] - hk) > kHeightTol;
       bool back = off_c && !off_a;
+      // With enough support, a plausible body position can outweigh a higher-scoring mirror.
+      bool body_wins = IsUltra() && fav == 1 && 2 * sa >= cur;
       bool wins = back ? (sa >= k * ACQ || tight >= k * TIGHT_N) && sa > 2 * cur + 5
-                       : enough && (sa > 2 * cur + 5 || acq_forced_);
+                       : enough && (sa > 2 * cur + 5 || acq_forced_ || body_wins);
       if (!wins) {
       } else if (on_lamp) {
         if (now - kept_said_ > 60) {
@@ -2383,9 +2474,12 @@ StepStat Solver::Step(double /*now*/) {
                    xa[0] * kDeg, sa, cur, how.c_str()));
         }
       } else {
-        log_(Fmt("acquired: yaw %+.2f deg t [%.3f %.3f %.3f] support %d (%d within %.1f deg, was %d)%s%s%s",
+        bool by_body = body_wins && !back && !acq_forced_ && !(sa > 2 * cur + 5);
+        log_(Fmt("acquired: yaw %+.2f deg t [%.3f %.3f %.3f] support %d (%d within %.1f deg, was %d)%s%s%s%s%s",
                  xa[0] * kDeg, xa[1], xa[2], xa[3], sa, tight, TIGHT_DEG, cur,
                  acq_forced_ ? ", by the mirror check" : "", back ? ", back at the height the fit has held" : "",
+                 trial_ ? Fmt(", in place of the saved alignment (yaw %+.2f deg)", x_[0] * kDeg).c_str() : "",
+                 by_body ? (", " + how).c_str() : "",
                  cur_lamp ? (", the old fit had " + lamp_c + " on a lamp").c_str() : ""));
         Reset(xa);
         since_ = brk_;
@@ -2774,7 +2868,7 @@ void Sync::Retime(double old_e, double new_e) {
     double t = r.tg - new_e, w;
     M3 R;
     V3 p;
-    if (!poses_.At(t, R, p) || !poses_.Speed(t, w) || poses_.Still(t) || w > kWmax) continue;
+    if (!poses_.At(t, R, p) || !poses_.Speed(t, w) || poses_.Still(t) || w > Wmax()) continue;
     T.push_back(t);
     O.push_back(p + R * r.od);
     D.push_back(R * r.dd);
@@ -2919,6 +3013,11 @@ bool Sync::SetCalibration(const std::string &json, std::string *err) {
   grid_quest_ = optics_.headset() == Optics::kQuest && !cfg_.learn_grid;
   bool was_ultra = IsUltra();
   solver_.SetUltra(optics_.headset() == Optics::kPico4Ultra);
+  if (was_ultra && !IsUltra()) {
+    ahead_.clear();
+    prev_short_.clear();
+    waiting_.clear();
+  }
   solver_.SetDimDots(optics_.headset() == Optics::kFrame || IsUltra());
   if (was_ultra != IsUltra() && !cfg_.arrival_clock && !timing_learned_)
     expo_ = IsUltra() ? kUltraExposure : kExpoDefault;
@@ -2933,6 +3032,8 @@ void Sync::HeadsetReset() {
   grid_ = FrameGrid(grid_quest_);
   grid_logged_.clear();
   waiting_.clear();
+  ahead_.clear();
+  prev_short_.clear();
 }
 
 void Sync::SetStreamer(const std::string &system) {
@@ -3025,6 +3126,8 @@ void Sync::ClearAlignment() {
     if (IsUltra() || !timing_trials_.empty()) {
       timing_trials_.clear();
       timing_ = Timing{};
+      ahead_.clear();
+      prev_short_.clear();
       waiting_.clear();
       locked_ = false;
     }
@@ -3222,13 +3325,30 @@ void Sync::OnLine(double pc, const char *line) {
   spots_.frames++;
   spots_.seen += nb;
   if (!have_optics_) { spots_.other += nb; return; }
+  if (IsUltra()) {
+    // the PICO's short frames saturate small LED lamps as well as the lasers (its laser dots are the bigger ones, 15-50
+    // px, but a lamp's can grow as big): a lamp is there in the frame before too, a laser hardly ever
+    auto &pv = prev_short_[cam];
+    bool consecutive = pv.first > 0 && hs > pv.first && hs - pv.first < kSteadyGap;
+    std::vector<Spot> was = bl;
+    for (Spot &b : bl) {
+      if (consecutive)
+        for (const Spot &q : pv.second)
+          if (std::abs(q.x10 - b.x10) < kSteadyR10 && std::abs(q.y10 - b.y10) < kSteadyR10) { b.steady = true; break; }
+      if (b.steady) spots_.steady++;
+    }
+    pv.first = hs;
+    pv.second.swap(was);
+    nb = 0;
+    for (const Spot &b : bl) nb += !b.steady;
+  }
   double hg = have_lag ? hs - lag : std::numeric_limits<double>::quiet_NaN();  // frame time, headset clock
   if (have_lag && grid_.period(cam) > 0) solver_.SetFramePeriod(grid_.period(cam));
   double grid_pc;
   if (!clock_.Map(hs - (have_lag ? lag : 0.0), grid_pc)) { spots_.other += nb; return; }
   double expo = expo_;
   double t = grid_pc - expo - (have_lag ? 0.0 : kLagFallback);
-  waiting_.push_back({pc, t, hg, grid_pc, cam, have_lag, std::move(bl)});
+  Queue({pc, t, hg, grid_pc, cam, have_lag, std::move(bl)}, hs);
   // the frames whose head pose is in (one after their pose time), or that waited long enough, oldest first
   while (!waiting_.empty()) {
     V3 lp;
@@ -3245,11 +3365,40 @@ void Sync::OnLine(double pc, const char *line) {
   }
 }
 
+void Sync::Queue(Shot s, double hs) {
+  if (!IsUltra()) { waiting_.push_back(std::move(s)); return; }
+  auto &q = ahead_[s.cam];
+  q.push_back({hs, std::move(s)});
+  // the oldest goes on once kSteadyAhead frames follow it, or once the newest is well past it (a camera stopped)
+  while (!q.empty() && ((int)q.size() > kSteadyAhead || hs - q.front().hs > 0.3)) {
+    Ahead &a = q.front();
+    for (Spot &b : a.shot.bl) {
+      if (b.steady) continue;
+      int cx = b.x10, cy = b.y10;
+      double th = a.hs;
+      bool run = true;
+      for (int j = 1; j <= kSteadyAhead && run; j++) {
+        run = j < (int)q.size() && q[j].hs > th && q[j].hs - th < kSteadyGap;
+        if (!run) break;
+        run = false;
+        for (const Spot &n : q[j].shot.bl)
+          if (std::abs(n.x10 - cx) < kSteadyR10 && std::abs(n.y10 - cy) < kSteadyR10) { cx = n.x10; cy = n.y10; run = true; break; }
+        th = q[j].hs;
+      }
+      if (run) { b.steady = true; spots_.steady++; }
+    }
+    waiting_.push_back(std::move(a.shot));
+    q.pop_front();
+  }
+}
+
 void Sync::Use(const Shot &f) {
   const double t = f.t, hg = f.hg, grid_pc = f.grid_pc;
-  const int cam = f.cam, nb = (int)f.bl.size();
+  const int cam = f.cam;
   const bool have_lag = f.have_lag;
   const std::vector<Spot> &bl = f.bl;
+  int nb = (int)bl.size();
+  if (IsUltra()) for (const Spot &b : bl) nb -= b.steady;
   M3 R; V3 p;
   double w;
   if (!poses_.At(t, R, p) || !poses_.Speed(t, w)) { spots_.other += nb; return; }
@@ -3273,7 +3422,7 @@ void Sync::Use(const Shot &f) {
   M3 Rc;
   V3 tc;
   bool frame = have_lag && optics_.Pose(cam, Rc, tc);
-  if (frame && w <= kWmax) solver_.AddFrame(t, hg, cam, p + R * tc, R * Rc);
+  if (frame && w <= Wmax()) solver_.AddFrame(t, hg, cam, p + R * tc, R * Rc);
   struct View { Solver *solver; double t; M3 R; V3 p; };
   std::vector<View> views;
   if (IsUltra() && have_lag && !timing_trials_.empty()) {
@@ -3281,13 +3430,22 @@ void Sync::Use(const Shot &f) {
     for (auto &kv : timing_trials_) {
       View v{&kv.second, grid_pc - kv.first};
       double speed;
-      if (!poses_.At(v.t, v.R, v.p) || !poses_.Speed(v.t, speed) || speed > kWmax || poses_.Still(v.t)) continue;
+      if (!poses_.At(v.t, v.R, v.p) || !poses_.Speed(v.t, speed) || speed > Wmax() || poses_.Still(v.t)) continue;
       if (frame) v.solver->AddFrame(v.t, hg, cam, v.p + v.R * tc, v.R * Rc);
       views.push_back(v);
     }
   }
   for (const Spot &b : bl) {
     int x10 = b.x10, y10 = b.y10, npx = b.npx;
+    if (b.steady) {  // not a sighting, but where a lamp is (Solver::LampVeto)
+      V3 o, d;
+      if (npx <= kMaxPx && w <= Wmax() && optics_.Ray(cam, x10 / 10.0 - 0.5, y10 / 10.0 - 0.5, o, d) &&
+          b.peak >= kBright) {
+        solver_.AddSteady(t, p + R * o, R * d);
+        for (auto &v : views) v.solver->AddSteady(v.t, v.p + v.R * o, v.R * d);
+      }
+      continue;
+    }
     if (npx > kMaxPx) { spots_.big++; continue; }
     if (IsUltra() && b.peak < kBright && (npx < 6 || b.peak < 100)) { spots_.dim++; continue; }
     V3 o, d, o1, d1, o2, d2;
@@ -3302,7 +3460,7 @@ void Sync::Use(const Shot &f) {
       fprintf(g_ray_dump, "R %.6f %d %.6f %.6f %.6f %.7f %.7f %.7f %.6f %.6f %.6f %.1f %d\n", t, cam, O.x, O.y, O.z, D.x,
               D.y, D.z, p.x, p.y, p.z, w, b.peak);
     }
-    if (w > kWmax) { spots_.fast++; continue; }
+    if (w > Wmax()) { spots_.fast++; continue; }
     bool bright = b.peak >= kBright;
     solver_.Add(t, p + R * o, R * d, hg, cam, bright, sr);  // dim ones too: they tell when the room is too light
     for (auto &v : views) v.solver->Add(v.t, v.p + v.R * o, v.R * d, hg, cam, bright, sr);
@@ -3319,6 +3477,7 @@ std::string Sync::Describe(const Spots &a, const Spots &b) {
   part(b.still - a.still, "while the headset was still");
   part(b.fast - a.fast, "while it turned fast");
   part(b.big - a.big, "lamps or windows");
+  part(b.steady - a.steady, "steady lights in consecutive frames");
   part(b.other - a.other, "without a headset pose");
   part(b.dim - a.dim, "dim, kept for a room too light for the dots to saturate");
   return Fmt("%ld bright spots, %ld used", n, b.used - a.used) + (why.empty() ? "" : " (" + why + ")");
@@ -3624,6 +3783,7 @@ StepStat Sync::StepWithTiming(double now) {
       solver_.AdoptTimingTrial(*winner);
       expo_ = offset;
       timing_learned_ = false;  // provisional until Timing::Estimate verifies both turn directions
+      ahead_.clear();
       waiting_.clear();
     }
     timing_trials_.clear();
@@ -3742,7 +3902,7 @@ Transform Sync::Tick(double now) {
       X4 x;
       double miss;
       if (Seed(cs, x, miss) && miss < 0.05) {
-        solver_.Reset(x);
+        solver_.Seed(x);
         log_(Fmt("seeded from saved stations: yaw %+.3f t [%.4f, %.4f, %.4f] miss %.1f cm", x[0] * kDeg, x[1], x[2], x[3], miss * 100));
       } else {
         log_("saved stations don't fit: acquiring");

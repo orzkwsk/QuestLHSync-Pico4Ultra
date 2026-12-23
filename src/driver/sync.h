@@ -38,6 +38,8 @@ constexpr double kExpoArrival = 0.020;  // s, grid -> exposure with the arrival-
 constexpr double kExpoDefault = 0.018;  // s, grid -> pose time with the round-trip clock, before it's learned
                                         // (CreoleCast learns 18.5, a replayed streamer 20.8)
 constexpr double kWmax = 60.0;          // deg/s: sightings while the head turns faster are skipped
+constexpr double kPicoAcqWin = 300.0;  // s, sparse sightings on PICO
+constexpr double kWmaxPico = 100.0;     // deg/s: a PICO's (Sync::Wmax)
 constexpr double kNearDeg = 5.0;        // deg: a fast-head sighting this close to a base station counts for timing
 constexpr int kTimingFirstN = 200;      // such sightings before the first (wide) timing estimate
 constexpr int kTimingNextN = 40;        // ... before each later one
@@ -63,6 +65,13 @@ inline bool FromStation(double sr, V3 p, V3 o, double lim) {
 // the running fit only within Solver::INLIER of a station
 constexpr int kBright = 250;
 constexpr int kLampPx = 20;             // blobs this big are steady lights (the frozen-pose check)
+// A lamp persists in consecutive short frames. A laser may also repeat at a
+// similar frequency to the camera, so only a strong excess vetoes a station.
+constexpr double kSteadyGap = 0.06;  // s
+constexpr int kSteadyR10 = 200;      // tenths of a pixel
+constexpr int kSteadyAhead = 2;
+constexpr int kLampVetoMin = 20;
+constexpr double kLampVetoRatio = 8.0;
 // a camera frame whose head pose hasn't come in yet waits for it this long: a learned timing can put the pose time
 // after the frame's arrival (the Frame's Steam Link: -6 ms, the newest pose then a few ms short of it)
 constexpr double kPoseWait = 0.1;       // s
@@ -110,6 +119,9 @@ constexpr double kLayoutEvery = 30.0;
 // the lighthouse devices worn or held tell two alignments apart (Solver::BodyFavours) when one puts them within
 // kBodyNear of the head and the other kBodyGap further
 constexpr double kBodyNear = 1.0, kBodyGap = 1.0;  // m
+// PICO: favour fits keeping worn or held devices close to the head.
+constexpr double kBodyGapPico = 0.4, kBodyAstrayPico = 0.5;  // m
+constexpr int kAstrayMul = 2;
 // ... or their motion does (Sync::BodyMotion): when the head went kBodyMoved, and they follow it one way by kBodyCorr
 // and the other way not (a fit and its mirror move them opposite ways)
 constexpr double kBodyMoved = 2.0, kBodyCorr = 0.2;  // m, correlation
@@ -323,12 +335,17 @@ class Solver {
   using MotionFn = std::function<double(const X4 &, double &)>;
   void SetMotion(MotionFn f) { motion_ = std::move(f); }
   void Reset(const X4 &x);
+  // On PICO the saved alignment is provisional until current sightings confirm it.
+  void Seed(const X4 &x);
   void PrepareTimingTrial(const Solver &source);
   void AdoptTimingTrial(Solver &winner);
   double TimingResidual();
   void Clear();  // forgets the sightings, the alignment and what hung on them; the stations stay (Sync::ForceRecalibrate)
   // g: the frame's time on the headset's clock (NaN until the frame grid is known)
   void Add(double t, V3 o, V3 d, double g, int cam, bool bright, double sr);
+  // a steady light's sighting (PICO: a spot there in the frame before too): a fit that puts a base station where many
+  // of these point has lined it up with a lamp (LampVeto)
+  void AddSteady(double t, V3 o, V3 d);
   void Replace(double from, const std::vector<double> &T, const std::vector<V3> &O, const std::vector<V3> &D,
                const std::vector<double> &G, const std::vector<int> &C, const std::vector<char> &B,
                const std::vector<float> &A);  // rays >= from
@@ -413,6 +430,9 @@ class Solver {
   bool Starved(const Rays &r) const;
   bool OnLamp(const X4 &x, const Rays &r, std::string &which) const;
   std::atomic<bool> ultra_{false};
+  double AcqWindow() const { return IsUltra() ? kPicoAcqWin : ACQ_WIN; }
+  bool trial_ = false;  // saved alignment still awaiting confirmation
+  double astray_said_ = -1e18;
   // the Steam Frame: its cameras seldom see a base station's dot saturate (a recording: 95% of the sightings of the
   // stations dim, while the bright spots were mostly other lights), so the dim ones always count, as in a room too light
   // (Starved)
@@ -425,6 +445,11 @@ class Solver {
   bool KeptHeight(double &h) const;  // the most-held height, once held kHeightKeep s
 
   Rays GetRays(double t0);
+  Rays GetSteady(double t0);
+  std::vector<double> lt_;  // the steady lights' sightings (AddSteady), under m_
+  std::vector<V3> lo_, ld_;
+  void LampVeto(const X4 &x, const std::vector<V3> &S, const std::vector<V3> &Z, const Rays &rays, const Rays &lamps,
+                double gate, std::vector<int> &cnt) const;
   void Support(const X4 &x, const std::vector<V3> &S, const std::vector<V3> &Z, const Rays &r, double gate, std::vector<int> &cnt) const;
   static int Score(const std::vector<int> &c);
   static void Cells(const Rays &r, const std::vector<char> &use, std::vector<int> &cnt);
@@ -530,7 +555,7 @@ class Sync {
   };
   Status GetStatus(double now);
   // the cameras' bright spots so far, and what became of them
-  struct Spots { long frames = 0, seen = 0, used = 0, still = 0, fast = 0, big = 0, other = 0, dim = 0; };
+  struct Spots { long frames = 0, seen = 0, used = 0, still = 0, fast = 0, big = 0, other = 0, dim = 0, steady = 0; };
   Spots spots() { std::lock_guard<std::mutex> g(net_); return spots_; }
   static std::string Describe(const Spots &from, const Spots &to);
   void StationsForDump(std::vector<std::string> &keys, std::vector<V3> &S) const {  // tools
@@ -584,10 +609,20 @@ class Sync {
   std::map<int, std::vector<std::pair<double, double>>> prev_big_;  // under net_: each camera's last steady lights
   long img_moved_ = 0, img_still_ = 0;  // under net_: of those, while SteamVR's headset stands still
   // under net_: short frames waiting for their head pose (kPoseWait), in arrival order
-  struct Spot { int x10, y10, npx, peak; };
+  struct Spot { int x10, y10, npx, peak; bool steady = false; };
+  // PICO: each camera's previous short frame (headset time, its spots), under net_. A lamp shows in nearly every short
+  // frame, a base station's laser in one now and then: a spot where the frame before had one is a steady light
+  std::map<int, std::pair<double, std::vector<Spot>>> prev_short_;
   struct Shot { double pc, t, hg, grid_pc; int cam; bool have_lag; std::vector<Spot> bl; };
+  // Look ahead to catch the first spot in a run after a lamp was briefly missed.
+  struct Ahead { double hs; Shot shot; };
+  std::map<int, std::deque<Ahead>> ahead_;
+  void Queue(Shot s, double hs);  // under net_: into waiting_, through ahead_ on a PICO
   std::deque<Shot> waiting_;
   void Use(const Shot &f);  // under net_
+  // sightings while the head turns faster are skipped: a PICO's global shutter frames carry their exposure times, so
+  // its timing error alone limits them, and its laser sightings are few
+  double Wmax() const { return IsUltra() ? kWmaxPico : kWmax; }
   double still_since_ = -1;
   bool frozen_said_ = false;
   double rate_t_ = 0, cam_fps_ = 0, spot_rate_ = 0, sight_rate_ = 0;
