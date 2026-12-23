@@ -3,15 +3,23 @@ package io.github.orzkwsk.questlhsync.pico;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Bundle;
+import android.text.InputFilter;
 import android.text.InputType;
-import android.net.InetAddresses;
 import android.view.Gravity;
+import android.view.inputmethod.EditorInfo;
 import android.widget.*;
 import java.io.*;
+import java.net.Inet4Address;
 
 public final class MainActivity extends Activity {
-    private EditText pc;
+    private final EditText[] octets = new EditText[4];
+    private Button importWifi;
     private TextView status;
     private Button button;
 
@@ -24,6 +32,48 @@ public final class MainActivity extends Activity {
         return view;
     }
 
+    private byte[] wifiAddress() {
+        ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+        Network network = manager.getActiveNetwork();
+        if (network == null) return null;
+        NetworkCapabilities caps = manager.getNetworkCapabilities(network);
+        if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return null;
+        LinkProperties links = manager.getLinkProperties(network);
+        if (links == null) return null;
+        for (LinkAddress link : links.getLinkAddresses()) {
+            if (link.getAddress() instanceof Inet4Address && !link.getAddress().isLoopbackAddress())
+                return link.getAddress().getAddress();
+        }
+        return null;
+    }
+
+    private void importWifiPrefix() {
+        byte[] ip = wifiAddress();
+        if (ip == null) {
+            Toast.makeText(this, "Wi-Fi の IPv4 を取得できません。手動で入力してください。", Toast.LENGTH_LONG).show();
+            return;
+        }
+        for (int i = 0; i < 3; i++)
+            octets[i].setText(Integer.toString(ip[i] & 255));
+        octets[3].requestFocus();
+        octets[3].selectAll();
+    }
+
+    private String pcAddress() {
+        String[] parts = new String[4];
+        for (int i = 0; i < parts.length; i++) {
+            String text = octets[i].getText().toString();
+            int value = text.matches("[0-9]{1,3}") ? Integer.parseInt(text) : -1;
+            if (value < 0 || value > 255) {
+                octets[i].requestFocus();
+                octets[i].setError("0～255 を入力してください");
+                return null;
+            }
+            parts[i] = Integer.toString(value);
+        }
+        return String.join(".", parts);
+    }
+
     @Override
     public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -33,16 +83,38 @@ public final class MainActivity extends Activity {
         box.setBackgroundColor(0xff101a26);
         label(box, "PicoLHSync", 30).setTextColor(0xff69ddd1);
         label(box, "SteamVR PC の IPv4 アドレス", 16);
-        pc = new EditText(this);
-        pc.setInputType(InputType.TYPE_CLASS_PHONE);
-        pc.setGravity(Gravity.CENTER);
-        pc.setEms(14);
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER);
+        importWifi = new Button(this);
+        importWifi.setAllCaps(false);
+        importWifi.setText("Wi-Fiから取得");
+        importWifi.setContentDescription("Wi-Fiから先頭3オクテットを取得");
+        importWifi.setOnClickListener(v -> importWifiPrefix());
+        row.addView(importWifi);
+        for (int i = 0; i < octets.length; i++) {
+            if (i > 0) label(row, ".", 22);
+            EditText field = new EditText(this);
+            octets[i] = field;
+            field.setInputType(InputType.TYPE_CLASS_NUMBER);
+            field.setFilters(new InputFilter[] {new InputFilter.LengthFilter(3)});
+            field.setEms(4);
+            field.setGravity(Gravity.CENTER);
+            field.setSelectAllOnFocus(true);
+            field.setImeOptions(i == 3 ? EditorInfo.IME_ACTION_DONE : EditorInfo.IME_ACTION_NEXT);
+            row.addView(field);
+        }
+        box.addView(row);
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(getAssets().open("pc.txt")))) {
-            pc.setText(getPreferences(0).getString("pc", reader.readLine()));
+            String saved = getPreferences(0).getString("pc", reader.readLine());
+            if (saved != null) {
+                String[] parts = saved.split("\\.", -1);
+                if (parts.length == 4) {
+                    for (int i = 0; i < parts.length; i++) octets[i].setText(parts[i]);
+                }
+            }
         } catch (IOException e) {
             throw new IllegalStateException(e);
         }
-        box.addView(pc);
         button = new Button(this);
         button.setMinWidth(360);
         button.setOnClickListener(v -> {
@@ -51,11 +123,8 @@ public final class MainActivity extends Activity {
                 startService(service.setAction("stop"));
                 return;
             }
-            String address = pc.getText().toString().trim();
-            if (!InetAddresses.isNumericAddress(address) || address.contains(":")) {
-                pc.setError("IPv4 を入力してください");
-                return;
-            }
+            String address = pcAddress();
+            if (address == null) return;
             getPreferences(0).edit().putString("pc", address).apply();
             service.putExtra("pc", address);
             if (CaptureService.needsCalibration(this)) {
@@ -88,7 +157,8 @@ public final class MainActivity extends Activity {
         public void run() {
             boolean active = CaptureService.running;
             status.setText(CaptureService.status);
-            pc.setEnabled(!active);
+            for (EditText field : octets) field.setEnabled(!active);
+            importWifi.setEnabled(!active);
             button.setText(active ? "停止" : "カメラ取得を開始");
             status.postDelayed(this, 500);
         }
