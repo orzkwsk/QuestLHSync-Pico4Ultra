@@ -70,24 +70,38 @@ public final class CaptureService extends Service {
         }
     }
 
+    private static final String ORIGINAL_BUILD = "1786140970";
+
     private static AtomicFile profile(Context context) {
-        return new AtomicFile(new File(context.getFilesDir(), "A9210-1786140970.json"));
+        // Preserve the original profile and keep arbitrary build strings out of paths.
+        String build = Build.VERSION.INCREMENTAL;
+        String key = ORIGINAL_BUILD.equals(build) ? build
+            : UUID.nameUUIDFromBytes(build.getBytes(StandardCharsets.UTF_8)).toString();
+        return new AtomicFile(new File(context.getFilesDir(), "A9210-" + key + ".json"));
+    }
+
+    private static boolean hasPreset(Context context) {
+        if (!ORIGINAL_BUILD.equals(Build.VERSION.INCREMENTAL)) return false;
+        try (InputStream in = context.getAssets().open("calibration.json")) {
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     static boolean needsCalibration(Context context) {
-        try (InputStream in = context.getAssets().open("calibration.json")) {
-            return false;
-        } catch (IOException e) {
-            return !profile(context).getBaseFile().exists();
-        }
+        return !hasPreset(context) && !profile(context).getBaseFile().exists();
     }
 
     private void connect(LocalAdb local) throws Exception {
         report("内部ADBに接続中");
         local.connect();
-        if (!"2000".equals(local.text("id -u")) || !"A9210".equals(local.text("getprop ro.product.model"))
-            || !"1786140970".equals(local.text("getprop ro.build.version.incremental")))
-            throw new IllegalStateException("未対応の機種、ファームウェア、またはADB権限");
+        if (!"2000".equals(local.text("id -u")))
+            throw new IllegalStateException("ADB shell 権限が必要です");
+        if (!"A9210".equals(local.text("getprop ro.product.model")))
+            throw new IllegalStateException("対応機種は PICO 4 Ultra (A9210) のみです");
+        if (!Build.VERSION.INCREMENTAL.equals(local.text("getprop ro.build.version.incremental")))
+            throw new IllegalStateException("ADB のビルドが端末と一致しません");
     }
 
     private String script(byte[] helper, boolean calibration) throws Exception {
@@ -100,11 +114,8 @@ public final class CaptureService extends Service {
     }
 
     private byte[] loadProfile(byte[] helper, boolean allowed) throws Exception {
-        try {
+        if (hasPreset(this))
             return asset("calibration.json");
-        } catch (FileNotFoundException absent) {
-            // Generic APK: only use a calibration acquired on this device.
-        }
         AtomicFile file = profile(this);
         if (file.getBaseFile().exists())
             return file.readFully();
@@ -146,10 +157,27 @@ public final class CaptureService extends Service {
         notifyAll();
     }
 
+    private HeadOrigin headOrigin() throws IOException {
+        String info = "HeadOrigin model=" + Build.MODEL + " device=" + Build.DEVICE
+            + " fw=" + Build.VERSION.INCREMENTAL;
+        try {
+            HeadOrigin origin = HeadOrigin.read(new File(HeadOrigin.PATH));
+            Log.i(TAG, info + " source=config_head.txt head_m=" + origin);
+            return origin;
+        } catch (IOException | SecurityException e) {
+            HeadOrigin origin = HeadOrigin.fallback(Build.MODEL, Build.DEVICE);
+            Log.w(TAG, info + " source=fallback head_m=" + origin + " reason=" + e);
+            return origin;
+        }
+    }
+
     private void capture(String pc, boolean allowed) {
         try {
+            if (Build.VERSION.INCREMENTAL.trim().isEmpty() || Build.UNKNOWN.equals(Build.VERSION.INCREMENTAL))
+                throw new IllegalStateException("ビルドを取得できません");
             byte[] helper = asset("capture");
-            byte[] calibration = loadProfile(helper, allowed);
+            HeadOrigin origin = headOrigin();
+            byte[] calibration = Calibration.withHeadOrigin(loadProfile(helper, allowed), origin);
             if (stopping) return;
             MessageDigest sha = MessageDigest.getInstance("SHA-256");
             String id = LocalAdb.hex(sha.digest(calibration)).substring(0, 16);
@@ -190,7 +218,10 @@ public final class CaptureService extends Service {
                 connect(local);
                 report("4眼の短露光フレームを待機中");
                 local.stream(script(helper, false), frames);
-                throw new IOException("カメラ処理が終了しました");
+                synchronized (this) {
+                    if (stopping || generation != session) return;
+                    throw frames.cameraFailure("カメラ処理が終了しました");
+                }
             } catch (IOException failure) {
                 synchronized (this) {
                     if (stopping || generation != session) return;
@@ -218,16 +249,23 @@ public final class CaptureService extends Service {
             this.session = session;
         }
 
+        private IOException cameraFailure(String message) {
+            // Avoid repeatedly starting a potentially incompatible camera ABI.
+            if (!streaming && !ORIGINAL_BUILD.equals(Build.VERSION.INCREMENTAL))
+                throw new IllegalStateException(message);
+            return new IOException(message);
+        }
+
         @Override
         public void write(int b) throws IOException {
             if (length == line.length)
-                throw new IOException("フレーム長異常");
+                throw cameraFailure("フレーム長異常");
             line[length++] = (byte) b;
             if (b != '\n')
                 return;
             String text = new String(line, 0, length - 1, StandardCharsets.US_ASCII);
             if (text.startsWith("E "))
-                throw new IOException("CameraReader error " + text.substring(2));
+                throw cameraFailure("CameraReader error " + text.substring(2));
             if (text.startsWith("F ")) {
                 String[] fields = text.split(" ", 7);
                 int cam = Integer.parseInt(fields[1]);

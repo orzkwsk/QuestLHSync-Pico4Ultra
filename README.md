@@ -15,9 +15,14 @@ on the PC. Keep USB debugging enabled on the headset.
 
 ## PICO 4 Ultra
 
-The app checks for **A9210, firmware build `1786140970`**. You'll need a
-Windows x64 PC with SteamVR, at least two visible base stations and a powered
-Lighthouse controller or tracker. Use a trusted local network.
+Capture is limited to **PICO 4 Ultra (A9210)**. Firmware build `1786140970`
+has been tested. Other builds can attempt capture if the camera interface
+and calibration format are compatible. Calibration is stored per build.
+At capture start the app reads `config_head.txt` or uses the model's default
+head origin if the file is missing or invalid.
+
+You'll need a Windows x64 PC with SteamVR, at least two visible base stations
+and a powered Lighthouse controller or tracker. Use a trusted local network.
 
 1. Download `PicoLHSync.apk` and `QuestLHSync-steamvr-<version>.zip` from the
    release above. The upstream PC installer downloads a different driver.

@@ -1,5 +1,6 @@
 package io.github.orzkwsk.questlhsync.pico;
 
+import android.os.Build;
 import android.util.Log;
 import java.io.*;
 import java.net.*;
@@ -102,7 +103,8 @@ final class HeadsetLink implements Closeable {
         client.setTcpNoDelay(true);
         OutputStream out = client.getOutputStream();
         out.write(
-            ascii("H QuestLHSync 1 serial=" + id + " model=PICO_4_Ultra fw=1786140970 module=PicoLHSync\n"
+            ascii("H QuestLHSync 1 serial=" + id + " model=PICO_4_Ultra fw="
+                + Build.VERSION.INCREMENTAL.replaceAll("[^a-zA-Z0-9._-]", "_") + " module=PicoLHSync\n"
                 + "C " + calibration.length + " pico/A9210\n"));
         out.write(calibration);
         ArrayBlockingQueue<byte[]> queue = new ArrayBlockingQueue<>(24);
