@@ -146,10 +146,25 @@ public final class CaptureService extends Service {
         notifyAll();
     }
 
+    private HeadOrigin headOrigin() throws IOException {
+        String info = "HeadOrigin model=" + Build.MODEL + " device=" + Build.DEVICE
+            + " fw=" + Build.VERSION.INCREMENTAL;
+        try {
+            HeadOrigin origin = HeadOrigin.read(new File(HeadOrigin.PATH));
+            Log.i(TAG, info + " source=config_head.txt head_m=" + origin);
+            return origin;
+        } catch (IOException | SecurityException e) {
+            HeadOrigin origin = HeadOrigin.fallback(Build.MODEL, Build.DEVICE);
+            Log.w(TAG, info + " source=fallback head_m=" + origin + " reason=" + e);
+            return origin;
+        }
+    }
+
     private void capture(String pc, boolean allowed) {
         try {
             byte[] helper = asset("capture");
-            byte[] calibration = loadProfile(helper, allowed);
+            HeadOrigin origin = headOrigin();
+            byte[] calibration = Calibration.withHeadOrigin(loadProfile(helper, allowed), origin);
             if (stopping) return;
             MessageDigest sha = MessageDigest.getInstance("SHA-256");
             String id = LocalAdb.hex(sha.digest(calibration)).substring(0, 16);

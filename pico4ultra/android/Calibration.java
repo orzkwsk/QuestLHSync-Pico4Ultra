@@ -6,6 +6,9 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 // A9210 offline header with the four image masks omitted by capture.cpp.
 final class Calibration {
@@ -34,6 +37,27 @@ final class Calibration {
                 s.append(d);
         }
         return s.toString();
+    }
+
+    // Both the cached JSON and build.py's bundled profile use the original
+    // A9210 origin. Apply the difference once per start, never to the cache.
+    static byte[] withHeadOrigin(byte[] profile, HeadOrigin head) throws JSONException {
+        HeadOrigin base = HeadOrigin.ULTRA;
+        // Rhi^T * (base - head). Only translation changes, not wire offsets.
+        double dx = base.y - head.y, dy = head.x - base.x, dz = base.z - head.z;
+        if (dx == 0 && dy == 0 && dz == 0)
+            return profile; // Keep the exact profile bytes and calibration-derived ID.
+        JSONObject root = new JSONObject(new String(profile, StandardCharsets.UTF_8));
+        JSONArray cameras = root.getJSONArray("PicoCameraCalibration");
+        if (cameras.length() != 4) throw new JSONException("Expected four tracking cameras");
+        for (int i = 0; i < cameras.length(); i++) {
+            JSONArray t = cameras.getJSONObject(i).getJSONArray("DeviceFromCamera");
+            if (t.length() != 16) throw new JSONException("Expected a 4x4 camera transform");
+            t.put(3, t.getDouble(3) + dx);
+            t.put(7, t.getDouble(7) + dy);
+            t.put(11, t.getDouble(11) + dz);
+        }
+        return root.toString().getBytes(StandardCharsets.UTF_8);
     }
 
     static byte[] decode(byte[] raw) throws IOException {
@@ -66,6 +90,7 @@ final class Calibration {
         require(b.getLong() == 4);
         StringBuilder json = new StringBuilder(
             "{\"kind\":\"pico\",\"Device\":{\"DeviceType\":\"A9210\"},\"PicoCameraCalibration\":[");
+        HeadOrigin base = HeadOrigin.ULTRA;
         for (int i = 0; i < 4; i++) {
             double[] p = params[i], t = numbers(b, 7);
             double w = t[0], x = t[1], y = t[2], z = t[3];
@@ -75,9 +100,9 @@ final class Calibration {
             double ir = 1-0.0058;
             if (i != 0) json.append(',');
             json.append("{\"Id\":").append(i).append(",\"ImageSize\":[640,480],\"DeviceFromCamera\":[")
-                .append(values(1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w), t[4]-0.02+0.01874,
-                               2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w), t[5]+0.05-0.05057,
-                               2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y), t[6]+0.04-0.05194))
+                .append(values(1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w), t[4]-0.02-base.y,
+                               2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w), t[5]+0.05+base.x,
+                               2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y), t[6]+0.04-base.z))
                 .append(",0,0,0,1],\"Projection\":{\"Model\":\"PinholeXY\",\"Coefficients\":[")
                 .append(values(p[0]*ir,p[1]*ir,p[2],p[3]+1))
                 .append("]},\"Distortion\":{\"Coefficients\":[")
