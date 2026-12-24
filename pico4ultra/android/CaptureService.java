@@ -70,16 +70,20 @@ public final class CaptureService extends Service {
         }
     }
 
+    private static boolean hasModel() {
+        return !Build.MODEL.trim().isEmpty() && !Build.UNKNOWN.equals(Build.MODEL);
+    }
+
     private static AtomicFile profile(Context context) {
         // Keep property values out of paths and separate pairs even when they contain dashes.
-        String key = Build.MODEL + "\0" + Build.VERSION.INCREMENTAL;
+        String key = (hasModel() ? Build.MODEL : "device:" + Build.DEVICE) + "\0" + Build.VERSION.INCREMENTAL;
         UUID id = UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8));
         return new AtomicFile(new File(context.getFilesDir(), "calibration-" + id + ".json"));
     }
 
     private static boolean hasPreset(Context context) {
         // Private --recording builds embed a profile for the original firmware only.
-        if (!"A9210".equals(Build.MODEL) || !"1786140970".equals(Build.VERSION.INCREMENTAL))
+        if (!HeadOrigin.sameModel(Build.MODEL, "A9210") || !"1786140970".equals(Build.VERSION.INCREMENTAL))
             return false;
         try (InputStream in = context.getAssets().open("calibration.json")) {
             return true;
@@ -97,8 +101,10 @@ public final class CaptureService extends Service {
         local.connect();
         if (!"2000".equals(local.text("id -u")))
             throw new IllegalStateException("ADB shell 権限が必要です");
-        if (!Build.MODEL.equals(local.text("getprop ro.product.model"))
-            || !Build.VERSION.INCREMENTAL.equals(local.text("getprop ro.build.version.incremental")))
+        boolean matches = hasModel()
+            ? HeadOrigin.sameModel(Build.MODEL, local.text("getprop ro.product.model"))
+            : Build.DEVICE.equals(local.text("getprop ro.product.device"));
+        if (!matches || !Build.VERSION.INCREMENTAL.equals(local.text("getprop ro.build.version.incremental")))
             throw new IllegalStateException("ADB の機種またはビルドが端末と一致しません");
     }
 
@@ -155,14 +161,29 @@ public final class CaptureService extends Service {
         notifyAll();
     }
 
+    private HeadOrigin headOrigin() {
+        String info = "HeadOrigin model=" + Build.MODEL + " device=" + Build.DEVICE
+            + " fw=" + Build.VERSION.INCREMENTAL;
+        try {
+            HeadOrigin origin = HeadOrigin.read(new File(HeadOrigin.PATH));
+            Log.i(TAG, info + " source=config_head.txt head_m=" + origin);
+            return origin;
+        } catch (IOException | SecurityException e) {
+            HeadOrigin origin = HeadOrigin.fallback(Build.MODEL, Build.DEVICE);
+            String source = origin == HeadOrigin.ZERO ? "zero" : "fallback";
+            Log.w(TAG, info + " source=" + source + " head_m=" + origin + " reason=" + e);
+            return origin;
+        }
+    }
+
     private void capture(String pc, boolean allowed) {
         try {
-            Log.i(TAG, "Unlimited model=" + Build.MODEL + " fw=" + Build.VERSION.INCREMENTAL);
-            if (Build.MODEL.trim().isEmpty() || Build.UNKNOWN.equals(Build.MODEL)
+            if ((!hasModel() && (Build.DEVICE.trim().isEmpty() || Build.UNKNOWN.equals(Build.DEVICE)))
                 || Build.VERSION.INCREMENTAL.trim().isEmpty() || Build.UNKNOWN.equals(Build.VERSION.INCREMENTAL))
                 throw new IllegalStateException("機種またはビルドを取得できません");
             byte[] helper = asset("capture");
-            byte[] calibration = loadProfile(helper, allowed);
+            HeadOrigin origin = headOrigin();
+            byte[] calibration = Calibration.withHeadOrigin(loadProfile(helper, allowed), origin);
             if (stopping) return;
             MessageDigest sha = MessageDigest.getInstance("SHA-256");
             String id = LocalAdb.hex(sha.digest(calibration)).substring(0, 16);

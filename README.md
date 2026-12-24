@@ -7,6 +7,12 @@ and firmware may fail, crash the camera helper or give incorrect tracking.
 Compatibility is not guaranteed. Check the actual model and firmware with
 `adb logcat -s PicoLHSync` after starting capture.
 
+At capture start, the app reads the head origin from `config_head.txt`.
+If that fails, it uses built-in values for PICO 4 Ultra, PICO 4, Neo 3
+and G3. For an unrecognized model with no usable file, it tries capture
+with a zero head origin (`source=zero` in the log). This mode is for
+checking camera access only. Positions may be offset even when locked.
+
 This experimental fork of [QuestLHSync by CreoleVR](https://github.com/CreoleVR/QuestLHSync)
 uses the headset's tracking cameras to align Lighthouse controllers and
 trackers with your headset in SteamVR. You don't need a tracker on your headset
